@@ -158,6 +158,24 @@ class Sync(unittest.TestCase):
         self.assertEqual(sync.main(), 0)
         return json.loads(self.summary.read_bytes())
 
+    def test_openrouter_alias_keeps_its_prefix_and_prices(self):
+        alias = "~m/chat-latest:free"
+        self.chat.append(dict(id=alias, pricing=dict(prompt="0", completion="0")))
+        self.chat.append(dict(id="~m/chat", pricing=dict(prompt="0.000004", completion="0.000008")))
+        self.run_sync()
+        self.assertIn(alias, self.channels[1]["models"].split(","))
+        self.assertEqual(self.options["ModelRatio"][alias], 0)
+        self.assertEqual(self.options["ModelRatio"]["~m/chat"], 2)
+        self.assertEqual(self.options["ModelRatio"]["m/chat"], 1)
+        self.assertFalse(self.run_sync()["changed"])
+
+    def test_invalid_alias_rejected_before_writes(self):
+        for mid in ["~", "~~m/chat", "m/~chat", "~cerebras-direct/m", "~m/" + "a" * 238]:
+            with self.subTest(mid=mid):
+                with patch.dict(self.chat[0], id=mid), self.assertRaises(ValueError):
+                    self.run_sync()
+                self.assertFalse(self.writes)
+
     def test_speech_only_repricing_and_timestamp(self):
         self.assertTrue(self.run_sync()["updated_speech_catalog"])
         with patch.object(catalog.time, "time", return_value=1):
