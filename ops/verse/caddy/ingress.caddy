@@ -1,0 +1,50 @@
+# Import inside the existing HTTPS site. Keep independent routes and TLS.
+@verse_other {
+    not {
+        method POST
+        path /v1/audio/speech
+    }
+}
+request_body @verse_other {
+    max_size 25MB
+}
+@verse_controls path /_verse/channel-sync/*
+handle @verse_controls {
+    reverse_proxy unix//config/verse/controls.sock {
+        header_up -Cookie
+        header_up -New-Api-User
+        header_up -X-Verse-Shell
+        transport http {
+            response_header_timeout 205s
+            keepalive off
+        }
+    }
+}
+@verse_manual {
+    method POST
+    path_regexp ^/api/channel/upstream_updates/(detect|detect_all|apply|apply_all)/?$
+}
+handle @verse_manual {
+    header Content-Type application/json
+    respond `{"success":false,"code":"MANAGED_CATALOG"}` 403
+}
+@verse_speech {
+    method POST
+    path /v1/audio/speech
+}
+handle @verse_speech {
+    request_body {
+        max_size 26214400
+    }
+    reverse_proxy new-api:3000 {
+        header_up X-Real-IP {remote_host}
+        header_up -Sec-WebSocket-Protocol
+        header_up -mj-api-secret
+        transport http {
+            keepalive off
+            response_header_timeout 310s
+            read_timeout 310s
+            write_timeout 310s
+        }
+    }
+}

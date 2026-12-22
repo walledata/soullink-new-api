@@ -1,0 +1,13 @@
+[Unit]
+Description=Private socket for New API channel controls
+RequiresMountsFor=/var/lib/docker/volumes/openrouter-gateway_caddy_config/_data
+
+[Socket]
+ListenStream=/var/lib/docker/volumes/openrouter-gateway_caddy_config/_data/verse/controls.sock
+DirectoryMode=0755
+SocketMode=0600
+RemoveOnStop=yes
+Backlog=64
+
+[Install]
+WantedBy=sockets.target

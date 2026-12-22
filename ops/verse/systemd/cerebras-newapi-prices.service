@@ -1,0 +1,14 @@
+[Unit]
+Description=Sync Cerebras prices and enable newly priced models in New API
+After=network-online.target docker.service openrouter-newapi-sync.service
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/openrouter-gateway
+ExecStart=/usr/bin/python3 -EsB /opt/openrouter-gateway/sync_cerebras_prices.py --apply
+TimeoutStartSec=150
+UMask=0077
+LimitCORE=0
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict

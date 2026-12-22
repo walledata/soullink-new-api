@@ -1,0 +1,11 @@
+[Unit]
+Description=Run OpenRouter to New API model & pricing sync every 4 hours (Asia/Shanghai)
+
+[Timer]
+OnCalendar=*-*-* 00/4:15:00
+RandomizedDelaySec=120
+Persistent=true
+Unit=openrouter-newapi-sync.service
+
+[Install]
+WantedBy=timers.target

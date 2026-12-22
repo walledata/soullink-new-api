@@ -1,0 +1,9 @@
+[Unit]
+Description=Sync Cerebras models and pricing every four hours (Asia/Shanghai)
+[Timer]
+OnCalendar=*-*-* 00/4:35:00 Asia/Shanghai
+AccuracySec=1s
+Persistent=true
+Unit=cerebras-newapi-prices.service
+[Install]
+WantedBy=timers.target

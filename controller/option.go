@@ -129,15 +129,17 @@ func GetOptions(c *gin.Context) {
 		Value: buildCompletionRatioMetaValue(optionValues),
 	})
 	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    options,
+		"success":      true,
+		"message":      "",
+		"data":         options,
+		"verse_prices": true,
 	})
 }
 
 type OptionUpdateRequest struct {
-	Key   string `json:"key"`
-	Value any    `json:"value"`
+	Key         string              `json:"key"`
+	Value       any                 `json:"value"`
+	VersePrices map[string]*float64 `json:"verse_prices,omitempty"`
 }
 
 func UpdatePasskeyDomains(c *gin.Context) {
@@ -187,8 +189,17 @@ func writePasskeyDomainSettingsError(c *gin.Context, err error) {
 func UpdateOption(c *gin.Context) {
 	var option OptionUpdateRequest
 	err := common.DecodeJson(c.Request.Body, &option)
-	if err != nil {
+	if err != nil || (option.VersePrices != nil && option.Value != nil) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if option.VersePrices != nil {
+		if err := model.UpdateVersePrices(option.Key, option.VersePrices); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		recordManageAudit(c, "option.update", map[string]any{"key": option.Key})
+		common.ApiSuccess(c, nil)
 		return
 	}
 	switch option.Value.(type) {

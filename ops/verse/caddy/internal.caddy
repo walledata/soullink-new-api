@@ -1,0 +1,18 @@
+http://:8124 {
+    bind unix//config/verse/newapi.sock|0666
+    @allow {
+        method GET
+        path /api/user/sessions /api/user/self
+    }
+    handle @allow {
+        reverse_proxy new-api:3000 {
+            header_up -Cookie
+            header_up -New-Api-User
+            header_up -Accept-Encoding
+            header_up Host {env.VERSE_HOST}
+        }
+    }
+    handle {
+        respond 404
+    }
+}

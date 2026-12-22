@@ -1,0 +1,44 @@
+name: Verse checks
+on:
+  pull_request:
+    branches: [verse-dev]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Review fork changes and upstream dependencies separately
+        run: bash ops/verse/tests/baseline.sh
+      - name: Test host programs without starting any units
+        run: python3 -B -m unittest discover -s ops/verse/tests -v
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.12'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.4.4'
+      - name: Build user interface and test channel actions
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun check -b
+          bun run test src/features/channels/verse
+          printf '%s\n' 'v1.0.0-rc.53+verse.1' > ../VERSION
+          sh ../ops/verse/tests/build-web.sh
+      - name: Compile and test gateway
+        env:
+          GOWORK: 'off'
+        run: |
+          for module in relaykit tokenkit pluginkit; do (cd "$module" && go build ./...); done
+          go test -race ./relay/verse/openrouter
+          go test ./controller -run '^TestVersePrice'
+          go test ./router
+          go build -o "$RUNNER_TEMP/new-api" .
+      - name: Package host files separately
+        run: git archive -o "$RUNNER_TEMP/verse-host.tar" HEAD ops/verse docs/verse
