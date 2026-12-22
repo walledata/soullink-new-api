@@ -75,6 +75,7 @@ def derive(ids, public, fixed):
 
 
 def run(apply=False):
+    from catalog_guard import scheduled_change, verify_routes
     import sync_openrouter_newapi as n
 
     n.load_env_file("private/cerebras-sync.env")
@@ -98,7 +99,7 @@ def run(apply=False):
 
     def options():
         values = {
-            x["key"]: json.loads(x["value"])
+            x["key"]: n.decode_json(x["value"])
             for x in call("/api/option/")
             if x["key"] in (*FIELDS, "ModelPrice")
         }
@@ -115,7 +116,7 @@ def run(apply=False):
         ).strip()
         check(state in ("inactive", "failed"), "another price sync is active")
 
-    def routes():
+    def routes(verify=False):
         channels = [call("/api/channel/" + str(i)) for i in (1, 2)]
         check(
             channels[1]["type"] == 1
@@ -127,6 +128,8 @@ def run(apply=False):
             not any(x.startswith(PREFIX) for x in channels[0]["models"].split(",")),
             "overlapping provider namespace",
         )
+        if verify:
+            verify_routes(2, channels[1])
         return [c["models"] for c in channels]
 
     def catalog():
@@ -134,7 +137,7 @@ def run(apply=False):
         public = n.http_json(caddy + "/cerebras/public/v1/models", timeout=25)["data"]
         return ids, public
 
-    original = routes()
+    original = routes(verify=apply)
     existing = original[1].split(",") if original[1] else []
     check(
         all(valid(m) for m in existing) and len(set(existing)) == len(existing),
@@ -184,12 +187,14 @@ def run(apply=False):
         check(routes() == original and options() == fresh, "concurrent edit before activation")
         final = existing + additions
         target = ",".join(final)
-        from catalog_guard import scheduled_change
-
         with scheduled_change(2, original[1], target):
             call("/api/channel/", {"id": 2, "models": target})
-        check(routes() == [original[0], target], "channel membership readback mismatch")
-        check(options() == fresh, "price change after activation")
+    if apply:
+        check(
+            routes(verify=True) == [original[0], ",".join(final)],
+            "channel membership readback mismatch",
+        )
+        check(options() == expected, "price change after activation")
     return dict(
         time=time.time(),
         apply=apply,

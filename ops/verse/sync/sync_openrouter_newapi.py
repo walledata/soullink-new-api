@@ -58,6 +58,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def checked_number(raw: str) -> float:
+    # A rounded-to-zero prompt would silently change the speech billing rule.
+    value = float(raw)
+    if not math.isfinite(value) or Decimal(str(value)) != Decimal(raw):
+        raise ValueError("non-finite or lossy JSON number")
+    return value
+
+
+def decode_json(body):
+    return json.loads(body, parse_float=checked_number, parse_constant=checked_number)
+
+
 def http_json(
     url: str,
     method: str = "GET",
@@ -76,7 +88,7 @@ def http_json(
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     with opener.open(req, timeout=timeout) as resp:
         body = resp.read().decode("utf-8")
-        return json.loads(body)
+        return decode_json(body)
 
 
 def round_ratio(val: float) -> float:
@@ -89,7 +101,7 @@ def round_ratio(val: float) -> float:
 
 
 def parse_float(v):
-    if v is None or v == "" or isinstance(v, bool):
+    if v is None or isinstance(v, bool) or (isinstance(v, str) and "_" in v):
         return None
     try:
         f = float(v)
@@ -100,87 +112,50 @@ def parse_float(v):
         return None
 
 
-def pick_image_unit_price(pricing_items: list[dict]) -> float | None:
-    """
-    Pick official per-image USD price for unit in ('image', 'megapixel', 'request').
-    Prefer billable='output_image' with no variant (base default tier);
-    if all items carry variants, prefer standard/1k/default tier, otherwise conservative median.
-    """
-    out_items = [
-        p
-        for p in pricing_items
-        if p.get("billable") == "output_image"
-        and p.get("unit") in ("image", "megapixel", "request")
-        and parse_float(p.get("cost_usd")) is not None
-        and parse_float(p.get("cost_usd")) >= 0
-    ]
-    if not out_items:
-        return None
-
-    # Prefer explicit image unit over megapixel if both exist without variant
-    no_variant = [p for p in out_items if not p.get("variant")]
-    if no_variant:
-        img_unit = [p for p in no_variant if p.get("unit") == "image"]
-        chosen = img_unit[0] if img_unit else no_variant[0]
-        return round_ratio(float(chosen["cost_usd"]))
-
-    # All variants named: prefer standard / default / 1k tier (avoiding ultra/4k)
-    preferred_tokens = ("default", "standard", "medium", "high_1k", "1k", "low_1k")
-    for tok in preferred_tokens:
-        for p in out_items:
-            v = str(p.get("variant", "")).lower()
-            if v == tok or tok in v:
-                return round_ratio(float(p["cost_usd"]))
-
-    costs = sorted(float(p["cost_usd"]) for p in out_items)
-    return round_ratio(costs[len(costs) // 2])
+def relative_ratio(cost, prompt):
+    result = cost / prompt
+    if cost and not result:
+        raise ValueError("price ratio underflow")
+    return round_ratio(result)
 
 
 def extract_image_only_pricing(pricing_items: list[dict]) -> tuple[str, dict]:
-    """
-    Returns ('token', {'model_ratio': ..., 'completion_ratio': ..., 'image_ratio': ...})
-    or ('price', {'model_price': ...})
-    or ('skip', {})
-    """
-    relevant = {"input_text", "input_image", "output_image"}
+    """A single price per image or a complete, unambiguous set of token prices."""
+    if not isinstance(pricing_items, list):
+        return "skip", {}
+    prices = {}
     for item in pricing_items:
-        if item.get("billable") in relevant and not item.get("variant"):
-            price = parse_float(item.get("cost_usd"))
-            if price is None or price < 0:
-                return "skip", {}
-    token_prices = {}
-    for p in pricing_items:
-        if p.get("unit") == "token" and not p.get("variant"):
-            cost = parse_float(p.get("cost_usd"))
-            if cost is not None and cost >= 0:
-                token_prices[p.get("billable")] = cost
+        if not isinstance(item, dict):
+            return "skip", {}
+        name, unit = item.get("billable"), item.get("unit")
+        cost = parse_float(item.get("cost_usd"))
+        if (
+            name not in ("input_text", "input_image", "output_image")
+            or item.get("variant") not in (None, "")
+            or cost is None
+            or cost < 0
+        ):
+            return "skip", {}
+        if name == "output_image" and unit == "image" and len(pricing_items) == 1:
+            return "price", {"model_price": round_ratio(cost)}
+        if unit != "token" or name in prices:
+            return "skip", {}
+        prices[name] = cost
 
-    if token_prices:
-        input_text = token_prices.get("input_text")
-        input_image = token_prices.get("input_image")
-        output_image = token_prices.get("output_image")
-
-        if input_text is not None and input_text > 0:
-            res = {"model_ratio": round_ratio(input_text * 1000.0 * USD_RATIO_UNIT)}
-            if output_image is not None and output_image >= 0:
-                res["completion_ratio"] = round_ratio(output_image / input_text)
-            if input_image is not None and input_image >= 0:
-                res["image_ratio"] = round_ratio(input_image / input_text)
-            return "token", res
-        elif output_image is not None and output_image > 0:
-            return "token", {
-                "model_ratio": round_ratio(output_image * 1000.0 * USD_RATIO_UNIT),
-                "completion_ratio": 1.0,
-                "image_ratio": 1.0,
-            }
-        elif input_text == 0 and output_image == 0 and input_image in (None, 0):
-            return "token", {"model_ratio": 0.0}
-
-    per_img = pick_image_unit_price(pricing_items)
-    if per_img is not None:
-        return "price", {"model_price": per_img}
-
-    return "skip", {}
+    prompt, output = prices.get("input_text"), prices.get("output_image")
+    if prompt is None or output is None:
+        return "skip", {}
+    if prompt == 0:
+        if any(prices.values()):
+            return "skip", {}
+        return "token", {"model_ratio": 0.0}
+    result = {
+        "model_ratio": round_ratio(prompt * 1000.0 * USD_RATIO_UNIT),
+        "completion_ratio": relative_ratio(output, prompt),
+    }
+    if "input_image" in prices:
+        result["image_ratio"] = relative_ratio(prices["input_image"], prompt)
+    return "token", result
 
 
 def fetch_openrouter_catalog(caddy_base: str):
@@ -210,8 +185,10 @@ def fetch_openrouter_catalog(caddy_base: str):
         try:
             ep_data = http_json(f"{caddy_base}{ep_path}", timeout=20)
             eps = ep_data.get("endpoints", [])
-            if eps and isinstance(eps[0], dict):
-                return m["id"], eps[0].get("pricing", []) or []
+            if eps:
+                rates = eps[0].get("pricing")
+                if rates and all(ep.get("pricing") == rates for ep in eps):
+                    return m["id"], rates
         except Exception as e:
             print("[WARN] endpoint pricing unavailable", type(e).__name__, file=sys.stderr)
         return m["id"], []
@@ -225,6 +202,8 @@ def fetch_openrouter_catalog(caddy_base: str):
 
 
 def main() -> int:
+    from catalog_guard import scheduled_change, verify_routes
+
     load_env_file("/opt/openrouter-gateway/private/newapi-sync.env")
 
     user_id = os.environ["NEWAPI_USER_ID"]
@@ -244,33 +223,32 @@ def main() -> int:
     chat_models, img_models, img_only_pricing = fetch_openrouter_catalog(caddy_base)
 
     # Preserve deterministic order: chat/multimodal models first, then image-only models
-    merged_ids = []
-    seen = set()
-    for m in chat_models:
-        mid = m.get("id", "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9._:+@/-]{1,240}", mid) or mid.startswith(
-            "cerebras-direct/"
-        ):
-            raise ValueError("invalid or overlapping model ID")
-        if mid not in seen:
-            seen.add(mid)
-            merged_ids.append(mid)
-    for m in img_models:
-        mid = m.get("id", "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9._:+@/-]{1,240}", mid) or mid.startswith(
-            "cerebras-direct/"
-        ):
-            raise ValueError("invalid or overlapping model ID")
-        if mid not in seen:
-            seen.add(mid)
-            merged_ids.append(mid)
+    def model_ids(rows):
+        ids = []
+        unique = set()
+        for row in rows:
+            mid = row["id"]
+            if (
+                not re.fullmatch(r"[A-Za-z0-9._:+@/-]{1,240}", mid)
+                or mid.startswith("cerebras-direct/")
+                or mid in unique
+            ):
+                raise ValueError("invalid, duplicate or overlapping model ID")
+            unique.add(mid)
+            ids.append(mid)
+        return ids
+
+    merged_ids = model_ids(chat_models)
+    chat_ids = set(merged_ids)
+    image_only = [mid for mid in model_ids(img_models) if mid not in chat_ids]
+    merged_ids.extend(image_only)
+    seen = set(merged_ids)
 
     # OpenRouter speech tariffs are distinct from New API's estimated audio token rates.
     from tts import catalog as tts_catalog
 
     speech_doc, speech_ids = tts_catalog.read(http_json, caddy_base, seen)
     merged_ids.extend(speech_ids)
-    seen.update(speech_ids)
     # 2. Fetch existing New API channel & options
     ch_resp = http_json(f"{newapi_base}/api/channel/{channel_id}", headers=api_headers)
     if not ch_resp.get("success") or not ch_resp.get("data"):
@@ -285,26 +263,34 @@ def main() -> int:
             f"Channel {channel_id} type is {ch_data.get('type')}, expected 20 (OpenRouter)"
         )
 
-    opt_resp = http_json(f"{newapi_base}/api/option/", headers=api_headers)
-    if not opt_resp.get("success"):
-        raise RuntimeError(f"Failed to read options: {opt_resp.get('message')}")
-    opts_map = {item["key"]: item["value"] for item in opt_resp.get("data", [])}
+    verify_routes(channel_id, ch_data)
 
-    def load_ratio_dict(key: str) -> dict:
-        obj = json.loads(opts_map[key])
-        if not isinstance(obj, dict):
-            raise ValueError("invalid option map")
-        return obj
+    price_keys = (
+        "ModelRatio",
+        "CompletionRatio",
+        "CacheRatio",
+        "CreateCacheRatio",
+        "ImageRatio",
+        "ModelPrice",
+    )
+    self_use = "SelfUseModeEnabled"
 
-    orig_dicts = {
-        "ModelRatio": load_ratio_dict("ModelRatio"),
-        "CompletionRatio": load_ratio_dict("CompletionRatio"),
-        "CacheRatio": load_ratio_dict("CacheRatio"),
-        "CreateCacheRatio": load_ratio_dict("CreateCacheRatio"),
-        "ImageRatio": load_ratio_dict("ImageRatio"),
-        "ModelPrice": load_ratio_dict("ModelPrice"),
-    }
+    def options():
+        resp = http_json(f"{newapi_base}/api/option/", headers=api_headers)
+        if resp.get("success") is not True:
+            raise RuntimeError("option readback failed")
+        raw = {item["key"]: item["value"] for item in resp["data"]}
+        values = {k: decode_json(raw[k]) for k in price_keys}
+        for rates in values.values():
+            if not isinstance(rates, dict) or not all(
+                type(v) in (int, float) for v in rates.values()
+            ):
+                raise ValueError("invalid option map")
+        if enable_self_use:
+            values[self_use] = raw.get(self_use)
+        return values, raw
 
+    orig_dicts, opts_map = options()
     model_ratio = dict(orig_dicts["ModelRatio"])
     completion_ratio = dict(orig_dicts["CompletionRatio"])
     cache_ratio = dict(orig_dicts["CacheRatio"])
@@ -315,11 +301,12 @@ def main() -> int:
     stats = {
         "chat_models_total": len(chat_models),
         "image_models_total": len(img_models),
-        "image_only_models_total": len(img_only_pricing),
+        "image_only_models_total": len(image_only),
         "merged_models_total": len(merged_ids),
         "priced_chat_ratio": 0,
         "priced_chat_free": 0,
         "skipped_chat_dynamic": 0,
+        "skipped_chat_invalid_cache": 0,
         "priced_image_token": 0,
         "priced_image_fixed": 0,
         "skipped_image_pricing": 0,
@@ -328,61 +315,64 @@ def main() -> int:
     unverified = set()
     # 3. Compute latest official pricing for /api/v1/models (overwrite OpenRouter entries)
     for m in chat_models:
-        mid = m.get("id", "").strip()
-        if not mid:
-            continue
+        mid = m["id"]
         p = m.get("pricing") or {}
         prompt = parse_float(p.get("prompt"))
         completion = parse_float(p.get("completion"))
 
-        if prompt is None or completion is None:
+        if prompt is None or completion is None or prompt < 0 or completion < 0:
             unverified.add(mid)
             stats["skipped_chat_dynamic"] += 1
             continue
 
-        if prompt < 0 or completion < 0:
+        try:
+            caches = {}
+            for key in ("input_cache_read", "input_cache_write"):
+                if key in p:
+                    price = parse_float(p[key])
+                    if price is None or price < 0 or (price and not prompt):
+                        raise ValueError("invalid cache price")
+                    caches[key] = relative_ratio(price, prompt) if price else 0.0
+        except (ValueError, OverflowError):
+            # Keep the old base price and its ratios together.
             unverified.add(mid)
-            stats["skipped_chat_dynamic"] += 1
+            stats["skipped_chat_invalid_cache"] += 1
+            print("[WARN] invalid cache pricing, skipped", mid, file=sys.stderr)
             continue
 
-        if prompt == 0 and completion == 0:
-            model_price.pop(mid, None)
-            model_ratio[mid] = 0.0
-            completion_ratio.pop(mid, None)
-            cache_ratio.pop(mid, None)
-            create_cache_ratio.pop(mid, None)
-            stats["priced_chat_free"] += 1
-            continue
-
-        if prompt <= 0:
+        if prompt == 0 and completion > 0:
             unverified.add(mid)
             stats["skipped_chat_dynamic"] += 1
             continue
 
         model_price.pop(mid, None)
         model_ratio[mid] = round_ratio(prompt * 1000.0 * USD_RATIO_UNIT)
-        completion_ratio[mid] = round_ratio(completion / prompt)
-
-        cache_read = parse_float(p.get("input_cache_read"))
-        if cache_read is not None and cache_read >= 0:
-            cache_ratio[mid] = round_ratio(cache_read / prompt)
+        if prompt:
+            completion_ratio[mid] = relative_ratio(completion, prompt)
+            stats["priced_chat_ratio"] += 1
         else:
-            cache_ratio.pop(mid, None)
-
-        cache_write = parse_float(p.get("input_cache_write"))
-        if cache_write is not None and cache_write > 0:
-            create_cache_ratio[mid] = round_ratio(cache_write / prompt)
-        else:
-            create_cache_ratio.pop(mid, None)
-
-        stats["priced_chat_ratio"] += 1
+            completion_ratio.pop(mid, None)
+            stats["priced_chat_free"] += 1
+        for key, ratios in (
+            ("input_cache_read", cache_ratio),
+            ("input_cache_write", create_cache_ratio),
+        ):
+            if key in caches:
+                ratios[mid] = caches[key]
+            else:
+                ratios.pop(mid, None)
 
     # 4. Compute latest official pricing for image-only models
-    for mid, pricing_items in img_only_pricing.items():
-        mode, vals = extract_image_only_pricing(pricing_items)
+    for mid in image_only:
+        try:
+            mode, vals = extract_image_only_pricing(img_only_pricing.get(mid, []))
+        except (ValueError, OverflowError):
+            mode, vals = "skip", {}
         if mode == "token":
             model_price.pop(mid, None)
             model_ratio[mid] = vals["model_ratio"]
+            completion_ratio.pop(mid, None)
+            image_ratio.pop(mid, None)
             if "completion_ratio" in vals:
                 completion_ratio[mid] = vals["completion_ratio"]
             if "image_ratio" in vals:
@@ -397,6 +387,7 @@ def main() -> int:
         else:
             unverified.add(mid)
             stats["skipped_image_pricing"] += 1
+            print("[WARN] incomplete or ambiguous image pricing, skipped", mid, file=sys.stderr)
 
     # 5. Semantic diff-before-write for options (skip unchanged keys)
     new_dicts = {
@@ -412,32 +403,46 @@ def main() -> int:
         existing = set(ch_data["models"].split(","))
         merged_ids = [mid for mid in merged_ids if mid in existing or mid not in unverified]
         stats["merged_models_total"] = len(merged_ids)
-    option_updates = []
-    for key, new_d in new_dicts.items():
-        if new_d != orig_dicts[key]:
-            option_updates.append(
-                (key, json.dumps(new_d, ensure_ascii=False, separators=(",", ":")))
-            )
-    if enable_self_use and opts_map.get("SelfUseModeEnabled") != "true":
-        option_updates.append(("SelfUseModeEnabled", "true"))
+    if enable_self_use:
+        new_dicts[self_use] = "true"
+    updated_options = [key for key, val in new_dicts.items() if val != orig_dicts[key]]
+    expected = dict(orig_dicts)
 
-    if option_updates:
+    def check_options():
+        actual, _ = options()
+        if actual != expected:
+            raise RuntimeError("price readback mismatch or concurrent edit")
+        return actual
+
+    if updated_options:
         os.makedirs(BACKUP_OPTIONS_DIR, exist_ok=True)
-        snapshot_keys = (
-            "ModelRatio",
-            "CompletionRatio",
-            "CacheRatio",
-            "CreateCacheRatio",
-            "ImageRatio",
-            "ModelPrice",
-            "SelfUseModeEnabled",
-        )
         snap_path = os.path.join(BACKUP_OPTIONS_DIR, "options-before-last-sync.json")
         with open(snap_path, "w", encoding="utf-8") as f:
-            json.dump({k: opts_map.get(k) for k in snapshot_keys}, f, ensure_ascii=False, indent=2)
+            json.dump(
+                {k: opts_map.get(k) for k in (*price_keys, self_use)},
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
         os.chmod(snap_path, 0o600)
 
-        for key, val in option_updates:
+        # The legacy API replaces a whole option. Refuse drift before each PUT,
+        # then overlay only verified provider entries on that fresh read.
+        managed = seen - unverified
+        for key in updated_options:
+            live = check_options()[key]
+            desired = new_dicts[key]
+            if key == self_use:
+                val = desired
+            else:
+                for mid in managed:
+                    if mid in desired:
+                        live[mid] = desired[mid]
+                    else:
+                        live.pop(mid, None)
+                if live != desired:
+                    raise RuntimeError("unexpected edit outside managed models")
+                val = json.dumps(live, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
             resp = http_json(
                 f"{newapi_base}/api/option/",
                 method="PUT",
@@ -445,16 +450,12 @@ def main() -> int:
                 payload={"key": key, "value": val},
                 timeout=30,
             )
-            if not resp.get("success"):
-                raise RuntimeError(f"Failed updating option {key}: {resp.get('message')}")
+            if resp.get("success") is not True:
+                raise RuntimeError(f"Failed updating option {key}")
+            expected[key] = desired
 
-    verification = http_json(f"{newapi_base}/api/option/", headers=api_headers)
-    if verification.get("success") is not True:
-        raise RuntimeError("option readback failed")
-    actual = {item["key"]: item["value"] for item in verification["data"]}
-    if any(json.loads(actual[k]) != v for k, v in new_dicts.items()):
-        raise RuntimeError("price readback mismatch")
-    speech_digest = tts_catalog.publish(speech_doc)
+    check_options()
+    speech_digest, speech_changed = tts_catalog.publish(speech_doc)
     stats.update(speech_models_total=len(speech_ids), speech_catalog_sha256=speech_digest)
     # 6. Diff-before-write for channel 1 (models, test_model, settings)
     orig_settings = {}
@@ -477,7 +478,9 @@ def main() -> int:
     new_models_str = ",".join(merged_ids)
     orig_models_str = (ch_data.get("models") or "").strip()
     desired_test_model = (
-        test_model if (test_model and test_model in seen) else (ch_data.get("test_model") or "")
+        test_model
+        if (test_model and test_model in merged_ids)
+        else (ch_data.get("test_model") or "")
     )
     orig_test_model = (ch_data.get("test_model") or "").strip()
 
@@ -495,8 +498,6 @@ def main() -> int:
         }
         if desired_test_model:
             channel_patch["test_model"] = desired_test_model
-
-        from catalog_guard import scheduled_change
 
         with scheduled_change(1, ch_data["models"], new_models_str):
             ch_put = http_json(
@@ -516,14 +517,18 @@ def main() -> int:
         or after.get("models") != new_models_str
         or after.get("base_url") != ch_data["base_url"]
         or after.get("type") != ch_data["type"]
+        or (desired_test_model and after.get("test_model") != desired_test_model)
         or json.loads(after.get("settings") or "{}") != new_settings
     ):
         raise RuntimeError("catalog activation verification failed")
-    updated_options = [k for k, _ in option_updates]
+    verify_routes(channel_id, after)
+    if channel_changed:
+        check_options()
     summary = {
         "synced_at": datetime.datetime.now().astimezone().isoformat(),
         "channel_id": channel_id,
-        "changed": bool(updated_options or channel_changed),
+        "changed": bool(updated_options or channel_changed or speech_changed),
+        "updated_speech_catalog": speech_changed,
         "updated_options": updated_options,
         "updated_channel": channel_changed,
         "test_model": desired_test_model,

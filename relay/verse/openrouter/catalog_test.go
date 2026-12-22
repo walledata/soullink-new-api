@@ -27,9 +27,17 @@ func TestAtomicCatalogReplacement(t *testing.T) {
 	old := cc.load()
 	require.NotNil(t, old)
 	assert.Same(t, old, cc.load())
-	for _, bad := range []string{"{", strings.Replace(source, "vendor/one", "vendor/two", 1), strings.Replace(source, "prompt", "missing", 1)} {
+	for _, bad := range []string{
+		"{",
+		strings.Replace(source, "vendor/one", "vendor/two", 1),
+		strings.Replace(source, "prompt", "missing", 1),
+		strings.Replace(source, `"pricing":`, `"canonical_slug":false,"pricing":`, 1),
+		strings.Replace(source, `"total_count":1`, `"total_count":1.0`, 1),
+		strings.Replace(source, `"speech"}]`, `"speech"},{"type":false}]`, 1),
+	} {
 		publish(bad)
 		assert.Same(t, old, cc.load())
+		assert.Nil(t, (&catalogCache{path: cc.path}).load())
 	}
 	publish(strings.ReplaceAll(source, "vendor/one", "vendor/two"))
 	next := cc.load()

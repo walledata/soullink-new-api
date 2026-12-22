@@ -1,6 +1,7 @@
 """Allow one exact catalog transition for the duration of the sync's New API PUT."""
 
 import base64
+import json
 import subprocess
 import uuid
 from contextlib import contextmanager
@@ -31,6 +32,35 @@ def _sql(stmt):
 def _value(s):
     encoded = base64.b64encode(s.encode("utf-8")).decode("ascii")
     return "convert_from(decode('%s','base64'),'UTF8')" % encoded
+
+
+def verify_routes(i, channel):
+    # Channel.Update commits the model list before UpdateAbilities. Compare both
+    # tables in one snapshot, including on the next run when no PUT is planned.
+    models, groups, status = channel["models"], channel["group"], channel["status"]
+    if (
+        type(i) is not int
+        or i not in (1, 2)
+        or type(status) is not int
+        or not models
+        or not groups
+        or "" in groups.split(",")
+    ):
+        raise ValueError("invalid channel readback")
+    result = _sql(
+        f"""
+        SELECT json_agg(json_build_array(a."group", a.model, a.enabled))
+          FROM public.channels c JOIN public.abilities a ON a.channel_id = c.id
+         WHERE c.id = {i} AND c.models = {_value(models)}
+           AND c."group" = {_value(groups)} AND c.status = {status};
+    """
+    )
+    rows = json.loads(result) if result else []
+    expected = {
+        (g, m, status == 1) for g in groups.split(",") for m in models.strip(",").split(",")
+    }
+    if len(rows) != len(expected) or {tuple(row) for row in rows} != expected:
+        raise RuntimeError(f"channel {i} routing readback mismatch")
 
 
 def _issue(i, old, new, request):
