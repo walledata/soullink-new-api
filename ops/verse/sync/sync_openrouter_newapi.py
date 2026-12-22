@@ -239,8 +239,10 @@ def main() -> int:
         for row in rows:
             mid = row["id"]
             if (
-                not re.fullmatch(r"[A-Za-z0-9._:+@/-]{1,240}", mid)
-                or mid.startswith("cerebras-direct/")
+                not isinstance(mid, str)
+                or len(mid) > 240
+                or not re.fullmatch(r"~?[A-Za-z0-9._:+@/-]+", mid)
+                or mid.removeprefix("~").startswith("cerebras-direct/")
                 or mid in unique
             ):
                 raise ValueError("invalid, duplicate or overlapping model ID")
