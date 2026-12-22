@@ -1,0 +1,13 @@
+[Unit]
+Description=Periodic sync of OpenRouter models (text + image) and official pricing into New API
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+LimitCORE=0
+WorkingDirectory=/opt/openrouter-gateway
+ExecStart=/usr/bin/python3 /opt/openrouter-gateway/sync_openrouter_newapi.py
+TimeoutStartSec=180

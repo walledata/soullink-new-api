@@ -1,0 +1,10 @@
+[Unit]
+Description=Local channel sync request for openrouter-newapi-sync
+After=verse-ui.socket
+
+[Path]
+PathChanged=/run/verse-ui/openrouter-newapi-sync.request
+Unit=openrouter-newapi-sync.service
+
+[Install]
+WantedBy=multi-user.target
