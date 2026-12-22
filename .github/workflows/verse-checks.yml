@@ -29,7 +29,8 @@ jobs:
           bun install --frozen-lockfile
           bun check -b
           bun run test src/features/channels/verse
-          bun run build
+          printf '%s\n' 'v1.0.0-rc.53+verse.1' > ../VERSION
+          sh ../ops/verse/tests/build-web.sh
       - name: Compile and test gateway
         env:
           GOWORK: 'off'

@@ -9,7 +9,7 @@ handle @verse_egress {
         max_size 26214400
     }
     reverse_proxy {$VERSE_RELAY} {
-        import verse_relay
+        import verse_relay off
         header_up -Authorization
         header_up -Cookie
         header_up -X-Api-Key
@@ -20,7 +20,7 @@ handle {
         max_size 25MB
     }
     reverse_proxy {$VERSE_RELAY} {
-        import verse_relay
+        import verse_relay 90s
         header_up -Authorization
         flush_interval -1
     }

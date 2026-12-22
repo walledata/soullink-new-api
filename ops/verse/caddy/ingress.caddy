@@ -41,6 +41,7 @@ handle @verse_speech {
         header_up -Sec-WebSocket-Protocol
         header_up -mj-api-secret
         transport http {
+            keepalive off
             response_header_timeout 310s
             read_timeout 310s
             write_timeout 310s
