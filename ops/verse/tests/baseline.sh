@@ -20,7 +20,7 @@ echo 'Dependency changes between the two upstream releases'
 git diff --name-status "$previous" "$official" -- \
   router/relay-router.go middleware/{auth,distributor,gzip,access_token_routes}.go \
   service/{channel_select,group,billing,billing_session,token_counter}.go \
-  model/{channel_satisfy,log,log_other,main}.go relay/common/relay_info.go \
+  controller/option.go model/{option,model_pricing_config,channel_satisfy,log,log_other,main}.go relay/common/relay_info.go \
   relay/helper/price.go web/src/lib/{http-client,auth-session}.ts \
   web/src/features/channels/{index.tsx,lib/channel-actions.ts} web/src/i18n/locales \
   .github/workflows

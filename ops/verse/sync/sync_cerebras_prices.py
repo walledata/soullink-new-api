@@ -95,6 +95,8 @@ def run(apply=False):
             timeout=30,
         )
         check(data.get("success") is True, "admin API rejected operation")
+        if apply and payload is None and path == "/api/option/":
+            check(data.get("verse_prices") is True, "gateway lacks scoped price updates")
         return data.get("data")
 
     def options():
@@ -161,10 +163,7 @@ def run(apply=False):
                 routes() == original and options() == expected,
                 "concurrent changes; refresh required",
             )
-            call(
-                "/api/option/",
-                {"key": k, "value": json.dumps(new, separators=(",", ":"), allow_nan=False)},
-            )
+            call("/api/option/", n.price_update(k, expected[k], new, updates))
             expected[k] = new
             check(options() == expected, "price readback mismatch")
     check(routes() == original, "channel models changed during sync")

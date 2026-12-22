@@ -66,6 +66,8 @@ class Sync(unittest.TestCase):
         self.writes = []
         self.read_count = 0
         self.edit_at = None
+        self.supported = True
+        self.edit_on_put = None
         self.stale = False
         self.fail_after_put = False
         ctx.enter_context(
@@ -119,13 +121,22 @@ class Sync(unittest.TestCase):
                 self.stale = self.fail_after_put
             else:
                 self.assertTrue(url.endswith("/api/option/"))
-                self.options[payload["key"]] = json.loads(payload["value"])
+                self.assertNotIn("value", payload)
+                table = self.options[payload["key"]]
+                if self.edit_on_put:
+                    table[self.edit_on_put] = 2.5
+                for mid, value in payload["verse_prices"].items():
+                    if value is None:
+                        table.pop(mid, None)
+                    else:
+                        table[mid] = value
             return dict(success=True)
         if url.endswith("/api/option/"):
             self.read_count += 1
             if self.read_count == self.edit_at:
                 self.options["ModelRatio"]["cerebras-direct/old"] = 2.5
             data = [dict(key=k, value=json.dumps(v)) for k, v in self.options.items()]
+            return dict(success=True, data=data, verse_prices=self.supported)
         elif url.endswith(("/api/channel/1", "/api/channel/2")):
             data = self.channels[int(url[-1])].copy()
         elif url.endswith("/api/channel/fetch_models/2"):
@@ -216,6 +227,33 @@ class Sync(unittest.TestCase):
             self.assertEqual(self.writes, writes)
             self.assertEqual(self.options["ModelRatio"]["cerebras-direct/old"], 2.5)
             self.assertFalse(self.path.exists())
+
+    def test_edit_during_put_survives_and_stops_activation(self):
+        self.edit_on_put = "cerebras-direct/old"
+        self.chat[0]["pricing"]["prompt"] = "0.000004"
+        with self.assertRaisesRegex(RuntimeError, "concurrent"):
+            self.run_sync()
+        self.assertEqual(self.options["ModelRatio"][self.edit_on_put], 2.5)
+        self.assertEqual(self.writes, ["ModelRatio"])
+        self.assertFalse(self.path.exists())
+
+    def test_cerebras_does_not_overwrite_openrouter_during_put(self):
+        self.edit_on_put = "m/chat"
+        self.cerebras.append("new")
+        with self.assertRaisesRegex(RuntimeError, "readback"):
+            cerebras.run(apply=True)
+        self.assertEqual(self.options["CompletionRatio"][self.edit_on_put], 2.5)
+        self.assertEqual(self.writes, ["CompletionRatio"])
+        self.assertNotIn("cerebras-direct/new", self.channels[2]["models"])
+
+    def test_old_gateway_never_receives_bulk_fallback(self):
+        self.supported = False
+        self.chat[0]["pricing"]["prompt"] = "0.000004"
+        self.cerebras.append("new")
+        for run in (self.run_sync, lambda: cerebras.run(apply=True)):
+            with self.assertRaisesRegex(RuntimeError, "gateway lacks"):
+                run()
+        self.assertFalse(self.writes)
 
     def check_failed_activation(self, run):
         self.fail_after_put = True

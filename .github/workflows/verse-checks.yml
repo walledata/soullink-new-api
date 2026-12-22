@@ -37,6 +37,7 @@ jobs:
         run: |
           for module in relaykit tokenkit pluginkit; do (cd "$module" && go build ./...); done
           go test -race ./relay/verse/openrouter
+          go test ./controller -run '^TestVersePrice'
           go test ./router
           go build -o "$RUNNER_TEMP/new-api" .
       - name: Package host files separately

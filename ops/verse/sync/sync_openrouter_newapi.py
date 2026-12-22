@@ -70,6 +70,16 @@ def decode_json(body):
     return json.loads(body, parse_float=checked_number, parse_constant=checked_number)
 
 
+def price_update(key, before, after, managed):
+    # Missing overrides are explicit deletions. Never send a stale copy of other models.
+    changes = {
+        m: after.get(m) for m in before.keys() | after.keys() if before.get(m) != after.get(m)
+    }
+    if not changes or not changes.keys() <= set(managed):
+        raise RuntimeError("unexpected edit outside managed models")
+    return {"key": key, "verse_prices": changes}
+
+
 def http_json(
     url: str,
     method: str = "GET",
@@ -279,6 +289,8 @@ def main() -> int:
         resp = http_json(f"{newapi_base}/api/option/", headers=api_headers)
         if resp.get("success") is not True:
             raise RuntimeError("option readback failed")
+        if resp.get("verse_prices") is not True:
+            raise RuntimeError("gateway lacks scoped price updates")
         raw = {item["key"]: item["value"] for item in resp["data"]}
         values = {k: decode_json(raw[k]) for k in price_keys}
         for rates in values.values():
@@ -426,28 +438,19 @@ def main() -> int:
             )
         os.chmod(snap_path, 0o600)
 
-        # The legacy API replaces a whole option. Refuse drift before each PUT,
-        # then overlay only verified provider entries on that fresh read.
         managed = seen - unverified
         for key in updated_options:
             live = check_options()[key]
             desired = new_dicts[key]
             if key == self_use:
-                val = desired
+                payload = {"key": key, "value": desired}
             else:
-                for mid in managed:
-                    if mid in desired:
-                        live[mid] = desired[mid]
-                    else:
-                        live.pop(mid, None)
-                if live != desired:
-                    raise RuntimeError("unexpected edit outside managed models")
-                val = json.dumps(live, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                payload = price_update(key, live, desired, managed)
             resp = http_json(
                 f"{newapi_base}/api/option/",
                 method="PUT",
                 headers=api_headers,
-                payload={"key": key, "value": val},
+                payload=payload,
                 timeout=30,
             )
             if resp.get("success") is not True:

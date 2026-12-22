@@ -6,7 +6,9 @@
 
 | 文件或目录 | 用途 |
 | --- | --- |
-| `router/relay-router.go` | 唯一改动的上游 Go 文件。在 SetRelayRouter 中分流语音价格查询、安装查询路由与读体限制、在原生分发后接管指定渠道 |
+| `router/relay-router.go` | 在 SetRelayRouter 中分流语音价格查询、安装查询路由与读体限制、在原生分发后接管指定渠道 |
+| `controller/option.go` | 在原有管理选项 GET 中声明支持按模型更新，PUT 增加可选的 `verse_prices`。保留原权限和管理审计 |
+| `model/verse_prices.go`、`controller/verse_prices_test.go` | 在原生价格事务内合并指定模型的单项改动，复用锁、价格校验与缓存更新。覆盖最后一次读取后外部改价的回归 |
 | `web/src/features/channels/index.tsx` | 唯一改动的上游前端文件。导入组件，在 Actions 中渲染一次 |
 | `router/verse_speech.go`、`relay/verse/openrouter/` | 新增路由辅助函数、目录、合成、价格、计费、Generation 归属和 Go 测试 |
 | `web/src/features/channels/verse/` | 新增组件和测试。复用 Button、useAuthStore、hasPermission、useTranslation、官方 HTTP 客户端和列表查询键 |
@@ -50,6 +52,7 @@ for module in . relaykit tokenkit pluginkit; do
 done
 make test
 go test -race ./relay/verse/openrouter
+go test ./controller -run '^TestVersePrice'
 ```
 
 版本示例须随实际构建替换。rc.53 的前端通过局部变量读取 import.meta.env，仅设置环境变量会让页面 revision 落为 0000。构建脚本沿用官方 Rsbuild 配置，只向客户端提供公开版本与生产模式。读回页面 data-build-rev 及 /api/status 对照验证。可在临时上下文中在 web 下运行 sh ../ops/verse/tests/build-web.sh，再按 Dockerfile 的 GOEXPERIMENT、PGO 与 ldflags 交叉编译 Linux 二进制，将其和三个许可文件放入相同的 Debian 运行阶段。记录工具链、构建命令、基础镜像摘要、对应源码及两个独立制品的摘要。核对实际镜像内无脚本、宿主机配置和 Docker 接口，运行时无宿主机管理权限。
@@ -73,7 +76,8 @@ go test -race ./relay/verse/openrouter
 脚本沿用管理 API 的 GET 和 PUT。OpenRouter 管理现有模型、价格及语音目录，Cerebras 管理独立前缀，并仅追加已验证价格的模型。两者分别使用 `newapi-sync.env` 和 `cerebras-sync.env`。保留未受管项、分组倍率和渠道密钥，不把未核实的价格当作免费。手动改过的受管价格可被下一次有效同步覆盖。语音目录先成对校验再原子发布。后续渠道写入或读回失败时任务失败，保留已生效的目录，继续按授权交集提供服务。先核实当前任务及分段写入结果，再决定恢复方式。
 
 * 每轮实际同步前后都要将管理接口返回的模型、分组和启用状态与 PostgreSQL 的 `channels`、`abilities` 逐项核对。即使名单未变，路由缺失、多余或状态不符也会报错。原生渠道和路由分两步提交。出现差异时暂停对应任务，查明原写入和一次许可状态，经确认后用原生渠道维护操作重建路由，复核数据库及网关缓存，再恢复任务。禁止盲目重发。
-* 两套程序共用文件锁，每次整表 PUT 前复读定价，发现变化即停止，已完成的单项写入需分别核对。最后一次 GET 和 PUT 之间没有原子保护。同步期间禁止从管理页或其他程序同时改价。人工调价前先暂停两个定时器和手动触发，等待在途任务结束，核对后恢复原计划。
+* 两套程序共用文件锁，逐项 PUT 前重读、写后核对。仅靠整表重读会丢失最后一次 GET 后其他人保存的价格，因此另在官方 `controller/option.go` 接入小范围写入。同步脚本仅对六个定价选项提交发生变化的受管模型。请求示例为 `{"key":"CacheRatio","verse_prices":{"vendor/a":0,"vendor/b":null}}`。零为明确倍率，null 移除该模型的覆盖项。禁止同时发送完整 `value`。普通管理界面的原有选项写法不变。
+* 新脚本要求先在同版网关确认 `GET /api/option/` 返回顶层 `verse_prices: true`，缺失时停止写入。不要退回旧版整表脚本。先在隔离环境验证网关和脚本组合，切换或回退时暂停两套任务及手动入口并排空。原生事务保护单次价格写入，多个选项与渠道更新分开提交。读回不符时停止后续步骤，逐项核实已保存结果。避免同期人工修改受管模型。
 * 仅接受明确的按张单价或完整的图片 Token 价格。缺输出价、混合单位、分档或多端点冲突都跳过，保留老模型的原价，不启用新模型。缓存读写价非法时整款模型跳过并告警，明确零价保留零倍率，未提供则沿用上游缺省规则。
 * 语音目录的计数、别名、模态及价格校验失败时保留旧文件。不可无损读写的 JSON 浮点数会导致拒绝，十进制价格字符串保留原文。`updated_speech_catalog` 单列内容变化，并计入 `changed`。只有顶层 `synced_at` 改变时两者不因此置真，文件摘要仍按实际字节计算。
 
@@ -96,6 +100,6 @@ go test -race ./relay/verse/openrouter
 
 ## 长期升级与源码交付
 
-选定官方 Release，阅读变更说明，固定 SHA，核对共同祖先。从最新 verse-dev 创建 codex/upgrade-版本 并合并该官方提交，记录冲突和行为变化。更新 baseline.sh 的前后两个 SHA。分别检查已有文件改动、删除和改名、新文件，以及两个官方版本间的鉴权、读体、分发、重试、可用性、倍率、结算、日志、浏览器刷新与翻译变化。即使入口无冲突也要重跑有关联的行为测试。普通 Merge Commit 合回，禁止强推。复核标签匹配和工作流实际状态，禁用不需要的自动发布，确认前不得推送任何标签。
+选定官方 Release，阅读变更说明，固定 SHA，核对共同祖先。从最新 verse-dev 创建 codex/upgrade-版本 并合并该官方提交，记录冲突和行为变化。更新 baseline.sh 的前后两个 SHA。分别检查已有文件改动、删除和改名、新文件，以及两个官方版本间的鉴权、读体、分发、重试、可用性、倍率、结算、日志、浏览器刷新与翻译变化。另查管理选项的权限、审计、价格事务与缓存更新。即使入口无冲突也要重跑有关联的行为测试。普通 Merge Commit 合回，禁止强推。复核标签匹配和工作流实际状态，禁用不需要的自动发布，确认前不得推送任何标签。
 
 保留 [上游项目](https://github.com/QuantumNous/new-api)、原作者署名和可见链接，随制品附带 [LICENSE](../../LICENSE)、[NOTICE](../../NOTICE) 和 [第三方许可](../../THIRD-PARTY-LICENSES.md)。在原生公告或关于页面显著提供与实际运行提交一致的免费源码下载、修改说明、版本和构建材料，验证匿名用户可取。源码包剔除密钥、业务数据、私有配置及回执。
