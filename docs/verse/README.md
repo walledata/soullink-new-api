@@ -6,11 +6,12 @@
 
 | 文件或目录 | 用途 |
 | --- | --- |
-| `router/relay-router.go` | 在 SetRelayRouter 中分流语音价格查询、安装查询路由与读体限制、在原生分发后接管指定渠道 |
+| `router/relay-router.go` | 在 SetRelayRouter 中分流语音价格查询、安装查询路由与读体限制、在原生分发后接管 OpenRouter 与 `soullink-direct` 渠道并注册 `/v1/audio/alignments` |
 | `controller/option.go` | 在原有管理选项 GET 中声明支持按模型更新，PUT 增加可选的 `verse_prices`。保留原权限和管理审计 |
 | `model/verse_prices.go`、`controller/verse_prices_test.go` | 在原生价格事务内合并指定模型的单项改动，复用锁、价格校验与缓存更新。覆盖最后一次读取后外部改价的回归 |
 | `web/src/features/channels/index.tsx` | 唯一改动的上游前端文件。导入组件，在 Actions 中渲染一次 |
-| `router/verse_speech.go`、`relay/verse/openrouter/` | 新增路由辅助函数、目录、合成、价格、计费、Generation 归属和 Go 测试 |
+| `router/verse_speech.go`、`relay/verse/openrouter/` | 新增 OpenRouter 语音路由辅助函数、目录、合成、价格、计费、Generation 归属和 Go 测试 |
+| `router/verse_direct.go`、`relay/verse/direct/` | 新增 `soullink-direct/` 自托管语音扩展，支持 `POST /v1/audio/speech` 流式透传、`POST /v1/audio/alignments` 对齐透传与原生按次计费及 Go 测试 |
 | `web/src/features/channels/verse/` | 新增组件和测试。复用 Button、useAuthStore、hasPermission、useTranslation、官方 HTTP 客户端和列表查询键 |
 | `ops/verse/` | 独立交付的宿主机程序、配置片段和测试 |
 | `.github/workflows/verse-checks.yml`、`docs/verse/` | 只读 PR 校验及维护文档 |
@@ -36,6 +37,8 @@
 * 仅输入价按 Unicode 字符数，只有输出价按 10 秒，双价按官方输入 Token 估计加 250 个输出 Token，双零免费。多说话人拼接各段 text，忽略附加指令的费用。按单价计算美元，再乘原生额度单位和生效分组倍率，使用原生受检舍入，溢出即拒绝。正价格可能舍入到零。估算额 Q 在请求前固定，实际预扣 H 可为零。供应商账单可高于或低于估算。
 * 2xx 首个非空片段在写客户端之前确定收费，包括心跳。结束或中断才结算一次 Q，并分别尝试统计与写消费记录。明确未发出、明确拒绝及正常空响应只通过原生机制退还实际预扣。错误响应须带可辨认的供应商错误结构，代理 502、504、丢失响应等未确认状态只保留 H 并告警。无自动追账。结算异常、消费日志失败、批次失败或崩溃均须人工对照原请求、资金、统计及日志，禁止重发、重复结算或按 Q 推断实际扣款。
 * `GET /v1/generation?id=...` 只查询本版本新请求。先在 `model.LOG_DB` 核实全局唯一消费记录及原用户、令牌、渠道、模型、请求路径和估算标记，再查原出口。读取上游费用不会改账。消费日志未写、已清理、标记冲突、令牌失效或额度耗尽均会导致不可查。发布前核对消费日志开关及留存策略。历史消费日志保留。
+* `soullink-direct/` 自托管语音渠道为 OpenAI 类型（手工维护，不接同步脚本，不受渠道 1、2 写入保护限制），按需设置可选环境变量 `VERSE_SOULLINK_DIRECT_CHANNEL_IDS`（逗号分隔渠道 ID）钉死渠道范围。渠道须配置 `model_mapping` 去掉 `soullink-direct/` 前缀后再发给上游；缺少映射时直接拒绝。
+* 三个 `soullink-direct/*` 模型（语音合成、转写、强制对齐）均在原生模型定价中显式设为按次计价 `ModelPrice = 0`，不依赖 `SelfUseModeEnabled` 或 `AcceptUnsetRatioModel` 放行。转写（`POST /v1/audio/transcriptions`）走原生转写链路（客户端上传 `.wav` 文件且保持 `CountToken=true`）；合成（`POST /v1/audio/speech`）与强制对齐（`POST /v1/audio/alignments`）由 `relay/verse/direct` 接管：合成按上游流式边收边转发并保留 `X-Audio-Sample-Rate`、`X-Audio-Channels`、`X-Audio-Format` 等响应头（入口代理配 `flush_interval -1`）；对齐按原样 JSON 转发至上游 `/align`。每次成功均走原生计费、累计请求次数并写入一条零额度消费日志。
 
 ## 网关版本号
 
@@ -84,7 +87,7 @@ for module in . relaykit tokenkit pluginkit; do
   (cd "$module" && go vet ./... && go build ./...)
 done
 make test
-go test -race ./relay/verse/openrouter
+go test -race ./relay/verse/openrouter ./relay/verse/direct
 go test ./controller -run '^TestVersePrice'
 ```
 
@@ -118,7 +121,7 @@ go test ./controller -run '^TestVersePrice'
 
 1. 公网 HTTPS 站点保留证书、独立路由及访问控制。移除旧语音路由、外层 Basic Auth、管理 Bearer 删除规则、HTML 重写与注入。原全站 25MB 限制由 ingress 片段按路径处理。站点内用 `route` 强制排序，依次导入 `ingress.caddy`、保留原有独立路由和指向网关的普通 `handle /v1/*`、最后导入 `management.caddy`。不得在专用语音路由之前再套一层原全站限制。
 2. 在站点外导入 `internal.caddy`。私有 newapi.sock 只接收 sessions 和 self 两个 GET。controls.sock 只承载受限同步。绑定路径受文件系统隔离。代理不要记录 Authorization、Cookie、临时链接或中继凭据。禁止启用明文凭据访问日志。
-3. 保留私有 18443 站点及其网络限制。把原出口地址作为 `VERSE_RELAY`，将原 Host、私有中继头与 transport 设置放在站点外的 `(verse_relay)` 片段中。在 transport 内以 `keepalive {args[0]}` 代替固定值。语音链两段禁用连接复用以获得完整的读超时，其他出口保留原 90 秒。不要在该片段重复设置 flush_interval、Authorization 或代理目标。用 `import egress.caddy` 替换原站点内全局大小限制和单一代理。按实际挂载使用完整导入路径。仅语音 POST 使用 26214400 字节，其他请求仍用 25MB。语音双向代理使用默认刷新以传播取消，公网入口 310 秒，现有内网 300 秒超时更早生效。校验完整私有配置并联测流式首段与取消。
+3. 保留私有 18443 站点及其网络限制。把原出口地址作为 `VERSE_RELAY`，将原 Host、私有中继头与 transport 设置放在站点外的 `(verse_relay)` 片段中。在 transport 内以 `keepalive {args[0]}` 代替固定值。语音链两段禁用连接复用以获得完整的读超时，其他出口保留原 90 秒。不要在该片段重复设置 flush_interval、Authorization 或代理目标。用 `import egress.caddy` 替换原站点内全局大小限制和单一代理。按实际挂载使用完整导入路径。仅语音 POST 使用 26214400 字节，其他请求仍用 25MB。OpenRouter 出口代理使用默认刷新以传播取消；公网入口 `ingress.caddy` 的 `@verse_speech` 显式启用 `flush_interval -1`，确保二进制 `audio/pcm` 等流式语音按块即时下发（公网入口 310 秒，现有内网 300 秒超时更早生效）。校验完整私有配置并联测流式首段与取消。
 4. 设置 `TRUSTED_PROXIES` 为直接代理的稳定地址或最小专用网段，核对容器重建前后的来源、伪造转发头、限流、Secure Cookie 与实际 HTTPS 来源。只允许预期的 Origin，关闭公开注册和密码注册，逐一检查登录页、匿名 API 和价格公开范围。
 5. 在封闭入口由每位管理员及 Root 按官方流程启用 TOTP。验证错误码、退出重登和旧会话失效，分开保管四个恢复码。Root 独立签发两枚具名令牌。两枚均需 `channel:read`、`channel:write`、`option:read`、`option:write`，仅 Cerebras 另需 `channel:operate`。记录到期和轮换责任，验证新凭据后撤销旧管理令牌并复验，禁止等待过渡期自然结束。模型 Key 独立。
 6. 浏览器只发送同源空体 POST，使用 JSON 媒体类型、会话 Bearer 和 `X-Verse-Sync: 1`。校验 sessions 和 self 两次成功、账号启用、管理角色、渠道 read、operate、write。仅匹配两个固定任务。确认两个定时器已就绪、无补跑或临近执行、两条 path 在等待后，才可手动触发。任务成功后刷新列表。拒绝、超时、状态未知均不得自动重发。服务不可用时仍应能管理原生渠道。
