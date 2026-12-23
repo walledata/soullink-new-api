@@ -1,8 +1,6 @@
 package direct
 
 import (
-	"context"
-	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -36,7 +34,7 @@ func Speech(c *gin.Context) {
 
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if isTimeout(ctx, err) {
 			fail(c, http.StatusGatewayTimeout, "Speech upstream timed out")
 			return
 		}
@@ -57,7 +55,7 @@ func Speech(c *gin.Context) {
 		firstN, firstErr = resp.Body.Read(buf)
 	}
 	if firstN == 0 || (firstErr != nil && firstErr != io.EOF) {
-		if errors.Is(firstErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if isTimeout(ctx, firstErr) {
 			fail(c, http.StatusGatewayTimeout, "Speech upstream timed out")
 			return
 		}

@@ -222,7 +222,8 @@ func TestVerseDirectEndToEndThroughRelayRouter(t *testing.T) {
 		{"/v1/audio/alignments", `{"model":"soullink-direct/drama3","text":"测试","sample_rate":16000,"audio_pcm_s16le_b64":"AAAA"}`},
 		{"/v1/audio/speech", `{"model":"soullink-direct/qwen3-forced-aligner-0.6b","input":"hi"}`},
 	} {
-		req, _ := http.NewRequest(http.MethodPost, srv.URL+tc.path, bytes.NewBufferString(tc.body))
+		req, err := http.NewRequest(http.MethodPost, srv.URL+tc.path, bytes.NewBufferString(tc.body))
+		require.NoError(t, err)
 		req.Header.Set("Authorization", "Bearer sk-directtoken")
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
@@ -242,7 +243,8 @@ func TestVerseDirectEndToEndThroughRelayRouter(t *testing.T) {
 		{"sk-adminlimited-3", "/v1/audio/alignments", `{"model":"soullink-direct/qwen3-forced-aligner-0.6b","text":"测试","sample_rate":16000,"audio_pcm_s16le_b64":"AAAA"}`},
 		{"sk-admintoken-3", "/v1/audio/speech", `{"model":"soullink-direct/unconfigured","input":"hi"}`},
 	} {
-		req, _ := http.NewRequest(http.MethodPost, srv.URL+tc.path, bytes.NewBufferString(tc.body))
+		req, err := http.NewRequest(http.MethodPost, srv.URL+tc.path, bytes.NewBufferString(tc.body))
+		require.NoError(t, err)
 		req.Header.Set("Authorization", "Bearer "+tc.token)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
@@ -252,7 +254,8 @@ func TestVerseDirectEndToEndThroughRelayRouter(t *testing.T) {
 	}
 
 	// 6. Bare unprefixed model name must fail (404 model not configured for any group)
-	bareReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/audio/speech", bytes.NewBufferString(`{"model":"drama3","input":"hi"}`))
+	bareReq, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/audio/speech", bytes.NewBufferString(`{"model":"drama3","input":"hi"}`))
+	require.NoError(t, err)
 	bareReq.Header.Set("Authorization", "Bearer sk-directtoken")
 	bareReq.Header.Set("Content-Type", "application/json")
 	bareResp, err := http.DefaultClient.Do(bareReq)
@@ -262,13 +265,15 @@ func TestVerseDirectEndToEndThroughRelayRouter(t *testing.T) {
 
 	// 7. OpenRouter TTS channel continues to dispatch to verseSpeech (openrouter) rather than direct.Speech
 	t.Setenv("VERSE_OPENROUTER_CHANNEL_ID", "")
-	orReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/audio/speech", bytes.NewBufferString(`{"model":"openrouter/demo-tts","input":"hi"}`))
+	orReq, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/audio/speech", bytes.NewBufferString(`{"model":"openrouter/demo-tts","input":"hi"}`))
+	require.NoError(t, err)
 	orReq.Header.Set("Authorization", "Bearer sk-directtoken")
 	orReq.Header.Set("Content-Type", "application/json")
 	orResp, err := http.DefaultClient.Do(orReq)
 	require.NoError(t, err)
-	orBody, _ := io.ReadAll(orResp.Body)
+	orBody, err := io.ReadAll(orResp.Body)
 	orResp.Body.Close()
+	require.NoError(t, err)
 	assert.Equal(t, http.StatusServiceUnavailable, orResp.StatusCode)
 	assert.Contains(t, string(orBody), `"type":"speech_error"`, "OpenRouter TTS must route to openrouter.Speech")
 

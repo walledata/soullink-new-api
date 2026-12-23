@@ -75,8 +75,11 @@ func setupBillingFixture(t *testing.T, modelPrices string) {
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(modelPrices))
 }
 
-func makeDistributedEngine(upstreamURL, modelName, mapping string, userSetting dto.UserSetting) *gin.Engine {
+func makeDistributedEngine(upstreamURL, modelName, mapping string, userSetting dto.UserSetting, pre ...gin.HandlerFunc) *gin.Engine {
 	r := gin.New()
+	for _, mw := range pre {
+		r.Use(mw)
+	}
 	r.Use(middleware.RelayPanicRecover())
 	r.Use(func(c *gin.Context) {
 		c.Set("id", 1)
@@ -132,7 +135,7 @@ func TestSpeechStreamingIncrementalFlushAndHeaders(t *testing.T) {
 		select {
 		case <-allowSecondChunk:
 		case <-time.After(3 * time.Second):
-			t.Error("client did not receive first chunk before upstream finished")
+			assert.Fail(t, "client did not receive first chunk before upstream finished")
 			return
 		}
 		_, _ = w.Write([]byte("PCM2"))
@@ -231,34 +234,16 @@ func TestSpeechInterruptedChunkedStreamSignalsEOFErrorWithoutJSON500(t *testing.
 	defer upstream.Close()
 
 	handlerDone := make(chan struct{})
-	engine := gin.New()
-	engine.Use(func(c *gin.Context) {
-		defer close(handlerDone)
-		c.Next()
-	})
-	engine.Use(middleware.RelayPanicRecover())
-	engine.Use(func(c *gin.Context) {
-		c.Set("id", 1)
-		c.Set("token_id", 7)
-		c.Set("token_name", "voice-tok")
-		c.Set("token_key", "fixture-tok")
-		c.Set("token_unlimited_quota", false)
-		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
-		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
-		common.SetContextKey(c, constant.ContextKeyUserQuota, 50000)
-		common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{})
-		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		c.Set(common.RequestIdKey, "req-test-1")
-		c.Set("original_model", "soullink-direct/drama3")
-		c.Set("channel_id", 3)
-		c.Set("channel_type", constant.ChannelTypeOpenAI)
-		c.Set("base_url", upstream.URL)
-		c.Set("channel_key", "fixture-gpu-key")
-		c.Set("model_mapping", `{"soullink-direct/drama3":"drama3"}`)
-		c.Next()
-	})
-	engine.POST(speechPath, Speech)
-	gateway := httptest.NewServer(engine)
+	gateway := httptest.NewServer(makeDistributedEngine(
+		upstream.URL,
+		"soullink-direct/drama3",
+		`{"soullink-direct/drama3":"drama3"}`,
+		dto.UserSetting{},
+		func(c *gin.Context) {
+			defer close(handlerDone)
+			c.Next()
+		},
+	))
 	defer gateway.Close()
 
 	resp, err := http.Post(gateway.URL+speechPath, "application/json", bytes.NewBufferString(`{"model":"soullink-direct/drama3","input":"hi","stream":true,"stream_format":"audio"}`))
@@ -280,7 +265,7 @@ func TestSpeechInterruptedChunkedStreamSignalsEOFErrorWithoutJSON500(t *testing.
 	select {
 	case <-handlerDone:
 	case <-time.After(3 * time.Second):
-		t.Fatal("gateway handler did not exit after aborting half-sent transfer")
+		require.Fail(t, "gateway handler did not exit after aborting half-sent transfer")
 	}
 }
 
@@ -575,34 +560,18 @@ func TestUpstreamTimeoutReturns504AndRefunds(t *testing.T) {
 		{speechPath, "soullink-direct/drama3", `{"soullink-direct/drama3":"drama3"}`},
 		{alignPath, "soullink-direct/qwen3-forced-aligner-0.6b", `{"soullink-direct/qwen3-forced-aligner-0.6b":"qwen3-forced-aligner-0.6b"}`},
 	} {
-		engine := gin.New()
-		engine.Use(func(c *gin.Context) {
-			ctx, cancel := context.WithTimeout(c.Request.Context(), 80*time.Millisecond)
-			defer cancel()
-			c.Request = c.Request.WithContext(ctx)
-			c.Set("id", 1)
-			c.Set("token_id", 7)
-			c.Set("token_name", "voice-tok")
-			c.Set("token_key", "fixture-tok")
-			c.Set("token_unlimited_quota", false)
-			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
-			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
-			common.SetContextKey(c, constant.ContextKeyUserQuota, 50000)
-			common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{})
-			common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-			c.Set(common.RequestIdKey, "req-timeout")
-			c.Set("original_model", tc.model)
-			c.Set("channel_id", 3)
-			c.Set("channel_type", constant.ChannelTypeOpenAI)
-			c.Set("base_url", upstream.URL)
-			c.Set("channel_key", "fixture-gpu-key")
-			c.Set("model_mapping", tc.mapping)
-			c.Next()
-		})
-		engine.POST(speechPath, Speech)
-		engine.POST(alignPath, Align)
-
-		gateway := httptest.NewServer(engine)
+		gateway := httptest.NewServer(makeDistributedEngine(
+			upstream.URL,
+			tc.model,
+			tc.mapping,
+			dto.UserSetting{},
+			func(c *gin.Context) {
+				ctx, cancel := context.WithTimeout(c.Request.Context(), 80*time.Millisecond)
+				defer cancel()
+				c.Request = c.Request.WithContext(ctx)
+				c.Next()
+			},
+		))
 		resp, err := http.Post(gateway.URL+tc.path, "application/json", bytes.NewBufferString(`{"model":"`+tc.model+`","input":"hi"}`))
 		gateway.Close()
 		require.NoError(t, err)
@@ -614,4 +583,26 @@ func TestUpstreamTimeoutReturns504AndRefunds(t *testing.T) {
 		require.NoError(t, model.DB.First(&user, 1).Error)
 		assert.Equal(t, 50000, user.Quota, "timed out request must refund pre-consumed quota")
 	}
+
+	// Also verify transport-level ResponseHeaderTimeout (net.Error Timeout, not context.DeadlineExceeded) maps to 504.
+	origTimeout := transport.ResponseHeaderTimeout
+	transport.ResponseHeaderTimeout = 60 * time.Millisecond
+	t.Cleanup(func() { transport.ResponseHeaderTimeout = origTimeout })
+
+	gateway := httptest.NewServer(makeDistributedEngine(
+		upstream.URL,
+		"soullink-direct/drama3",
+		`{"soullink-direct/drama3":"drama3"}`,
+		dto.UserSetting{},
+	))
+	defer gateway.Close()
+	resp, err := http.Post(gateway.URL+speechPath, "application/json", bytes.NewBufferString(`{"model":"soullink-direct/drama3","input":"hi"}`))
+	require.NoError(t, err)
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusGatewayTimeout, resp.StatusCode, "ResponseHeaderTimeout must map to 504")
+
+	var user model.User
+	require.NoError(t, model.DB.First(&user, 1).Error)
+	assert.Equal(t, 50000, user.Quota, "transport header timeout must refund pre-consumed quota")
 }

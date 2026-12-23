@@ -205,6 +205,14 @@ func safeRequestID(raw string) string {
 	return ""
 }
 
+func isTimeout(ctx context.Context, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // verifyAccess re-checks token model limits and pinned channel constraints.
 // middleware.Distribute skips TokenModelLimitAllows and ability checks when an
 // admin channel pin (sk-<key>-<channel_id>) is used, so we enforce them here.

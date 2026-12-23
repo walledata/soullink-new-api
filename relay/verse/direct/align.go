@@ -2,7 +2,6 @@ package direct
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -34,7 +33,7 @@ func Align(c *gin.Context) {
 
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if isTimeout(ctx, err) {
 			fail(c, http.StatusGatewayTimeout, "Alignment upstream timed out")
 			return
 		}
@@ -50,7 +49,7 @@ func Align(c *gin.Context) {
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAlignRespBytes+1))
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if isTimeout(ctx, err) {
 			fail(c, http.StatusGatewayTimeout, "Alignment upstream timed out")
 			return
 		}
