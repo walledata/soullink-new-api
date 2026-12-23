@@ -1,6 +1,6 @@
 # Verse 语音扩展与渠道同步维护指南
 
-本分支在 [New API v1.0.0-rc.53](https://github.com/QuantumNous/new-api/commit/0143253591179419b6a1a374ee8e350018dd6c66) 上加入 OpenRouter 语音估算计费及两个渠道同步按钮。上次对照版本为 [rc.21](https://github.com/QuantumNous/new-api/commit/bde9b2f44887d34ec54799ae191d50f97914359e)。首次修改日期为 2026-12-22。版本号由构建时生成的临时 `VERSION` 决定。以实际完整提交和制品摘要辨别版本。
+本分支在 [New API v1.0.0-rc.53](https://github.com/QuantumNous/new-api/commit/0143253591179419b6a1a374ee8e350018dd6c66) 上加入 OpenRouter 语音估算计费及两个渠道同步按钮。上次对照版本为 [rc.21](https://github.com/QuantumNous/new-api/commit/bde9b2f44887d34ec54799ae191d50f97914359e)。首次修改日期为 2026-12-22。网关版本号由 Git 标签生成，规则见[网关版本号](#网关版本号)。以实际完整提交和制品摘要辨别版本。
 
 ## 审查边界
 
@@ -26,22 +26,44 @@
 * 2xx 首个非空片段在写客户端之前确定收费，包括心跳。结束或中断才结算一次 Q，并分别尝试统计与写消费记录。明确未发出、明确拒绝及正常空响应只通过原生机制退还实际预扣。错误响应须带可辨认的供应商错误结构，代理 502、504、丢失响应等未确认状态只保留 H 并告警。无自动追账。结算异常、消费日志失败、批次失败或崩溃均须人工对照原请求、资金、统计及日志，禁止重发、重复结算或按 Q 推断实际扣款。
 * `GET /v1/generation?id=...` 只查询本版本新请求。先在 `model.LOG_DB` 核实全局唯一消费记录及原用户、令牌、渠道、模型、请求路径和估算标记，再查原出口。读取上游费用不会改账。消费日志未写、已清理、标记冲突、令牌失效或额度耗尽均会导致不可查。发布前核对消费日志开关及留存策略。历史消费日志保留。
 
+## 网关版本号
+
+仓库中的 `VERSION` 保持为空，不写死版本号。构建前由 [`ops/verse/tests/version.sh`](../../ops/verse/tests/version.sh) 按构建提交生成，脚本中的 `base` 记录当前官方基线。
+
+| 构建 | `VERSION` | 镜像标签 |
+| --- | --- | --- |
+| 正式发布 `release` | 用 `git describe --tags --exact-match` 读取构建提交上的附注标签 `v1.0.0-rc.53+verse.N`。缺少标签、只有轻量标签、编号不合法、基线不符或同一提交有多个此类标签时，脚本失败并中止构建 | `rc.53-verse.N` |
+| CI 与评审 `review` | 有合法标签时同上。没有时为 `v1.0.0-rc.53+verse.dev.<12 位短 SHA>` | `rc.53-verse.dev.<12 位短 SHA>` |
+
+* 同一官方基线每发布一次网关，N 加 1，从 1 开始。当前线上为 `v1.0.0-rc.53+verse.1`，下一次发布为 `v1.0.0-rc.53+verse.2`。标签打在该次发布的构建提交上，推送后不移动、不删除，编号不复用。
+* 升级官方基线后 N 从 1 重新开始。同时更新 `version.sh` 的 `base` 与 `baseline.sh` 的 `official`。
+* Docker 镜像标签不能含 `+`。去掉 `v1.0.0-` 前缀并把 `+` 换成 `-`，例如 `rc.53-verse.1`。完整版本号写入 `org.opencontainers.image.version` 标记。镜像标签只用于辨认，部署仍按镜像摘要锁定。
+* `ops/verse/` 下的宿主机同步程序、触发服务及其配置单独用完整提交 SHA 记录版本，不使用网关版本号。`ops/verse/tests/` 中的 `version.sh` 和 `build-web.sh` 只是网关构建辅助脚本，不随宿主机程序部署。
+* 正式标签使用附注标签，先推送到 origin，再拉取到构建机。打标签和推送标签均需另行授权。
+* 首个网关版本 `v1.0.0-rc.53+verse.1` 对应 `08b343259a83a9831502d017c434a36445bf52bd`。该提交早于 `version.sh`，补打的标签只用于对照，不按本流程重新构建。
+
 ## 从源码构建与验证
 
-使用 Go 1.26.12、Bun 1.4.4 和包含 relaykit、tokenkit、pluginkit 的完整源码。只对新的临时目录写版本号。下列命令在仓库根目录使用，构建前将 HEAD 固定为审核通过的提交。不得将私有文件放入构建上下文。
+使用 Go 1.26.12、Bun 1.4.4 和包含 relaykit、tokenkit、pluginkit 的完整源码。只对新的临时目录写版本号。下列命令在仓库根目录使用，构建前将 HEAD 固定为审核通过的提交。不得将私有文件放入构建上下文。正式发布使用 `mode=release`，CI 和评审构建改为 `mode=review`。
 
 ```sh
 set -eu
+mode=release
 sha=$(git rev-parse HEAD)
+# 拉取 origin 上的网关标签。本地同名标签指向不同对象时 fetch 失败，须先查明原因
+git fetch --no-tags origin 'refs/tags/*:refs/tags/*'
+# 在导出前生成版本号，没有合法标签时正式发布在此失败
+version=$(sh ops/verse/tests/version.sh "$mode" "$sha")
+image_tag=$(printf '%s\n' "$version" | sed 's/^v[0-9][0-9.]*-//; s/+/-/g')
 tmp=$(mktemp -d)
 git archive "$sha" | tar -xf - -C "$tmp"
-printf '%s\n' 'v1.0.0-rc.53+verse.1' > "$tmp/VERSION"
+printf '%s\n' "$version" > "$tmp/VERSION"
 # 在临时上下文生成构建入口，原 Dockerfile 保持原样
 sed '/^RUN DISABLE_ESLINT_PLUGIN=/c\
 COPY ops/verse/tests/build-web.sh /build/build-web.sh\
 RUN sh /build/build-web.sh' "$tmp/Dockerfile" > "$tmp/Dockerfile.verse"
 docker build -f "$tmp/Dockerfile.verse" --platform linux/amd64 --label "org.opencontainers.image.revision=$sha" \
-  --label "org.opencontainers.image.version=$(cat "$tmp/VERSION")" -t verse-gateway:review "$tmp"
+  --label "org.opencontainers.image.version=$version" -t "verse-gateway:$image_tag" "$tmp"
 git archive -o "$tmp/verse-host-$sha.tar.gz" "$sha" ops/verse docs/verse
 bash ops/verse/tests/baseline.sh "$sha"
 python3 -B -m unittest discover -s ops/verse/tests -v
@@ -55,7 +77,7 @@ go test -race ./relay/verse/openrouter
 go test ./controller -run '^TestVersePrice'
 ```
 
-版本示例须随实际构建替换。rc.53 的前端通过局部变量读取 import.meta.env，仅设置环境变量会让页面 revision 落为 0000。构建脚本沿用官方 Rsbuild 配置，只向客户端提供公开版本与生产模式。读回页面 data-build-rev 及 /api/status 对照验证。可在临时上下文中在 web 下运行 sh ../ops/verse/tests/build-web.sh，再按 Dockerfile 的 GOEXPERIMENT、PGO 与 ldflags 交叉编译 Linux 二进制，将其和三个许可文件放入相同的 Debian 运行阶段。记录工具链、构建命令、基础镜像摘要、对应源码及两个独立制品的摘要。核对实际镜像内无脚本、宿主机配置和 Docker 接口，运行时无宿主机管理权限。
+版本号只由 `version.sh` 生成，不要手写。rc.53 的前端通过局部变量读取 import.meta.env，仅设置环境变量会让页面 revision 落为 0000。构建脚本沿用官方 Rsbuild 配置，只向客户端提供公开版本与生产模式。读回页面 data-build-rev 及 /api/status 对照验证。可在临时上下文中在 web 下运行 sh ../ops/verse/tests/build-web.sh，再按 Dockerfile 的 GOEXPERIMENT、PGO 与 ldflags 交叉编译 Linux 二进制，将其和三个许可文件放入相同的 Debian 运行阶段。记录工具链、构建命令、基础镜像摘要、对应源码及两个独立制品的摘要。核对实际镜像内无脚本、宿主机配置和 Docker 接口，运行时无宿主机管理权限。
 
 独立的数据库测试仅允许在网络断开的一次性命名空间执行。提供空白的 PostgreSQL 数据库 speechlog 和 MySQL 数据库 speech，并在该隔离环境执行 `VERSE_TEST_ISOLATED_DB=1 go test -count=1 -run '^TestGenerationOwnership$' -v ./relay/verse/openrouter`。它会创建测试日志表并执行 SQLite、PostgreSQL 和 MySQL 三种方言的归属用例。禁止指向生产或业务库。另测独立日志库。
 
@@ -100,6 +122,6 @@ go test ./controller -run '^TestVersePrice'
 
 ## 长期升级与源码交付
 
-选定官方 Release，阅读变更说明，固定 SHA，核对共同祖先。从最新 verse-dev 创建 codex/upgrade-版本 并合并该官方提交，记录冲突和行为变化。更新 baseline.sh 的前后两个 SHA。分别检查已有文件改动、删除和改名、新文件，以及两个官方版本间的鉴权、读体、分发、重试、可用性、倍率、结算、日志、浏览器刷新与翻译变化。另查管理选项的权限、审计、价格事务与缓存更新。即使入口无冲突也要重跑有关联的行为测试。普通 Merge Commit 合回，禁止强推。复核标签匹配和工作流实际状态，禁用不需要的自动发布，确认前不得推送任何标签。
+选定官方 Release，阅读变更说明，固定 SHA，核对共同祖先。从最新 verse-dev 创建 codex/upgrade-版本 并合并该官方提交，记录冲突和行为变化。更新 baseline.sh 的前后两个 SHA 和 version.sh 的 `base`，新基线的网关编号从 verse.1 开始。分别检查已有文件改动、删除和改名、新文件，以及两个官方版本间的鉴权、读体、分发、重试、可用性、倍率、结算、日志、浏览器刷新与翻译变化。另查管理选项的权限、审计、价格事务与缓存更新。即使入口无冲突也要重跑有关联的行为测试。普通 Merge Commit 合回，禁止强推。复核标签匹配和工作流实际状态，禁用不需要的自动发布，确认前不得推送任何标签。网关发布标签按[网关版本号](#网关版本号)的规则另行授权后再打。
 
 保留 [上游项目](https://github.com/QuantumNous/new-api)、原作者署名和可见链接，随制品附带 [LICENSE](../../LICENSE)、[NOTICE](../../NOTICE) 和 [第三方许可](../../THIRD-PARTY-LICENSES.md)。在原生公告或关于页面显著提供与实际运行提交一致的免费源码下载、修改说明、版本和构建材料，验证匿名用户可取。源码包剔除密钥、业务数据、私有配置及回执。
