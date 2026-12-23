@@ -287,11 +287,16 @@ func TestSpeechNonStreamingWAVAndUpstreamFailure(t *testing.T) {
 	}))
 	defer upstream.Close()
 
+	reqDone := make(chan struct{}, 1)
 	gateway := httptest.NewServer(makeDistributedEngine(
 		upstream.URL,
 		"soullink-direct/drama3",
 		`{"soullink-direct/drama3":"drama3"}`,
 		dto.UserSetting{},
+		func(c *gin.Context) {
+			defer func() { reqDone <- struct{}{} }()
+			c.Next()
+		},
 	))
 	defer gateway.Close()
 
@@ -300,15 +305,14 @@ func TestSpeechNonStreamingWAVAndUpstreamFailure(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	require.NoError(t, err)
+	<-reqDone
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, "audio/wav", resp.Header.Get("Content-Type"))
 	assert.Equal(t, wavBytes, body)
 
 	var logs []model.Log
-	require.Eventually(t, func() bool {
-		logs = nil
-		return model.LOG_DB.Find(&logs).Error == nil && len(logs) == 1
-	}, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, model.LOG_DB.Find(&logs).Error)
+	require.Len(t, logs, 1)
 	assert.False(t, logs[0].IsStream)
 	assert.Contains(t, logs[0].Other, `"is_stream":false`)
 	assert.Equal(t, 0, logs[0].Quota)
@@ -317,8 +321,10 @@ func TestSpeechNonStreamingWAVAndUpstreamFailure(t *testing.T) {
 	failMode.Store(true)
 	resp2, err := http.Post(gateway.URL+speechPath, "application/json", bytes.NewBufferString(`{"model":"soullink-direct/drama3","input":"你好","voice":"bad"}`))
 	require.NoError(t, err)
-	errBody, _ := io.ReadAll(resp2.Body)
+	errBody, err := io.ReadAll(resp2.Body)
 	resp2.Body.Close()
+	require.NoError(t, err)
+	<-reqDone
 	assert.Equal(t, http.StatusUnprocessableEntity, resp2.StatusCode)
 	assert.JSONEq(t, `{"detail":"bad voice"}`, string(errBody))
 
@@ -483,11 +489,16 @@ func TestBillingPositivePerCallPriceSettlesAndRefunds(t *testing.T) {
 	}))
 	defer upstream.Close()
 
+	reqDone := make(chan struct{}, 1)
 	gateway := httptest.NewServer(makeDistributedEngine(
 		upstream.URL,
 		"soullink-direct/drama3",
 		`{"soullink-direct/drama3":"drama3"}`,
 		dto.UserSetting{},
+		func(c *gin.Context) {
+			defer func() { reqDone <- struct{}{} }()
+			c.Next()
+		},
 	))
 	defer gateway.Close()
 
@@ -503,11 +514,10 @@ func TestBillingPositivePerCallPriceSettlesAndRefunds(t *testing.T) {
 	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	<-reqDone
 
 	var user model.User
-	require.Eventually(t, func() bool {
-		return model.DB.First(&user, 1).Error == nil && user.RequestCount == 1
-	}, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, model.DB.First(&user, 1).Error)
 	assert.Equal(t, 40000, user.Quota)
 	assert.Equal(t, 10000, user.UsedQuota)
 	assert.Equal(t, 1, user.RequestCount)
@@ -533,6 +543,7 @@ func TestBillingPositivePerCallPriceSettlesAndRefunds(t *testing.T) {
 		if tc.oversized {
 			assert.Len(t, errBody, 1<<20, "error body forwarding must be capped at 1 MiB")
 		}
+		<-reqDone
 		require.NoError(t, model.DB.First(&user, 1).Error)
 		assert.Equal(t, 40000, user.Quota, "status=%d must refund pre-consumed quota", tc.code)
 		assert.Equal(t, 1, user.RequestCount)
@@ -560,12 +571,14 @@ func TestUpstreamTimeoutReturns504AndRefunds(t *testing.T) {
 		{speechPath, "soullink-direct/drama3", `{"soullink-direct/drama3":"drama3"}`},
 		{alignPath, "soullink-direct/qwen3-forced-aligner-0.6b", `{"soullink-direct/qwen3-forced-aligner-0.6b":"qwen3-forced-aligner-0.6b"}`},
 	} {
+		reqDone := make(chan struct{}, 1)
 		gateway := httptest.NewServer(makeDistributedEngine(
 			upstream.URL,
 			tc.model,
 			tc.mapping,
 			dto.UserSetting{},
 			func(c *gin.Context) {
+				defer func() { reqDone <- struct{}{} }()
 				ctx, cancel := context.WithTimeout(c.Request.Context(), 80*time.Millisecond)
 				defer cancel()
 				c.Request = c.Request.WithContext(ctx)
@@ -573,10 +586,11 @@ func TestUpstreamTimeoutReturns504AndRefunds(t *testing.T) {
 			},
 		))
 		resp, err := http.Post(gateway.URL+tc.path, "application/json", bytes.NewBufferString(`{"model":"`+tc.model+`","input":"hi"}`))
-		gateway.Close()
 		require.NoError(t, err)
 		_, _ = io.ReadAll(resp.Body)
 		resp.Body.Close()
+		<-reqDone
+		gateway.Close()
 		assert.Equal(t, http.StatusGatewayTimeout, resp.StatusCode, "path=%s must map deadline exceeded to 504", tc.path)
 
 		var user model.User
@@ -589,17 +603,23 @@ func TestUpstreamTimeoutReturns504AndRefunds(t *testing.T) {
 	transport.ResponseHeaderTimeout = 60 * time.Millisecond
 	t.Cleanup(func() { transport.ResponseHeaderTimeout = origTimeout })
 
+	reqDone := make(chan struct{}, 1)
 	gateway := httptest.NewServer(makeDistributedEngine(
 		upstream.URL,
 		"soullink-direct/drama3",
 		`{"soullink-direct/drama3":"drama3"}`,
 		dto.UserSetting{},
+		func(c *gin.Context) {
+			defer func() { reqDone <- struct{}{} }()
+			c.Next()
+		},
 	))
 	defer gateway.Close()
 	resp, err := http.Post(gateway.URL+speechPath, "application/json", bytes.NewBufferString(`{"model":"soullink-direct/drama3","input":"hi"}`))
 	require.NoError(t, err)
 	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
+	<-reqDone
 	assert.Equal(t, http.StatusGatewayTimeout, resp.StatusCode, "ResponseHeaderTimeout must map to 504")
 
 	var user model.User
