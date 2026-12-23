@@ -2,7 +2,7 @@ package direct
 
 import (
 	"bytes"
-	"encoding/json"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -76,6 +77,7 @@ func setupBillingFixture(t *testing.T, modelPrices string) {
 
 func makeDistributedEngine(upstreamURL, modelName, mapping string, userSetting dto.UserSetting) *gin.Engine {
 	r := gin.New()
+	r.Use(middleware.RelayPanicRecover())
 	r.Use(func(c *gin.Context) {
 		c.Set("id", 1)
 		c.Set("token_id", 7)
@@ -114,7 +116,7 @@ func TestSpeechStreamingIncrementalFlushAndHeaders(t *testing.T) {
 		gotReqID = r.Header.Get("X-Request-ID")
 		raw, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
-		require.NoError(t, json.Unmarshal(raw, &gotBody))
+		require.NoError(t, common.Unmarshal(raw, &gotBody))
 
 		w.Header().Set("Content-Type", "audio/pcm")
 		w.Header().Set("X-Audio-Sample-Rate", "24000")
@@ -195,11 +197,91 @@ func TestSpeechStreamingIncrementalFlushAndHeaders(t *testing.T) {
 	assert.Equal(t, 3, logs[0].ChannelId)
 	assert.Contains(t, logs[0].Other, `"billing_mode":"verse_direct_per_call"`)
 	assert.Contains(t, logs[0].Other, `"upstream_model":"drama3"`)
+	assert.Contains(t, logs[0].Other, `"is_stream":true`)
 	var user model.User
 	require.NoError(t, model.DB.First(&user, 1).Error)
 	assert.Equal(t, 50000, user.Quota)
 	assert.Equal(t, 0, user.UsedQuota)
 	assert.Equal(t, 1, user.RequestCount)
+}
+
+func TestSpeechInterruptedChunkedStreamSignalsEOFErrorWithoutJSON500(t *testing.T) {
+	setupBillingFixture(t, `{"soullink-direct/drama3":0}`)
+
+	firstReadDone := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/pcm")
+		w.Header().Set("X-Audio-Sample-Rate", "24000")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = w.Write([]byte("PCM1"))
+		flusher.Flush()
+
+		select {
+		case <-firstReadDone:
+		case <-time.After(3 * time.Second):
+			return
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	handlerDone := make(chan struct{})
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) {
+		defer close(handlerDone)
+		c.Next()
+	})
+	engine.Use(middleware.RelayPanicRecover())
+	engine.Use(func(c *gin.Context) {
+		c.Set("id", 1)
+		c.Set("token_id", 7)
+		c.Set("token_name", "voice-tok")
+		c.Set("token_key", "fixture-tok")
+		c.Set("token_unlimited_quota", false)
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserQuota, 50000)
+		common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{})
+		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
+		c.Set(common.RequestIdKey, "req-test-1")
+		c.Set("original_model", "soullink-direct/drama3")
+		c.Set("channel_id", 3)
+		c.Set("channel_type", constant.ChannelTypeOpenAI)
+		c.Set("base_url", upstream.URL)
+		c.Set("channel_key", "fixture-gpu-key")
+		c.Set("model_mapping", `{"soullink-direct/drama3":"drama3"}`)
+		c.Next()
+	})
+	engine.POST(speechPath, Speech)
+	gateway := httptest.NewServer(engine)
+	defer gateway.Close()
+
+	resp, err := http.Post(gateway.URL+speechPath, "application/json", bytes.NewBufferString(`{"model":"soullink-direct/drama3","input":"hi","stream":true,"stream_format":"audio"}`))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	first := make([]byte, 4)
+	_, err = io.ReadFull(resp.Body, first)
+	require.NoError(t, err)
+	assert.Equal(t, "PCM1", string(first))
+	close(firstReadDone)
+
+	tail, readErr := io.ReadAll(resp.Body)
+	assert.Error(t, readErr, "aborted upstream stream must not deliver clean EOF")
+	assert.NotContains(t, string(tail), `"error"`, "RelayPanicRecover must not append JSON 500 onto audio")
+
+	// Wait for the hijacked server goroutine to finish bill.finish before tearing down DB.
+	select {
+	case <-handlerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("gateway handler did not exit after aborting half-sent transfer")
+	}
 }
 
 func TestSpeechNonStreamingWAVAndUpstreamFailure(t *testing.T) {
@@ -243,6 +325,7 @@ func TestSpeechNonStreamingWAVAndUpstreamFailure(t *testing.T) {
 		return model.LOG_DB.Find(&logs).Error == nil && len(logs) == 1
 	}, 2*time.Second, 10*time.Millisecond)
 	assert.False(t, logs[0].IsStream)
+	assert.Contains(t, logs[0].Other, `"is_stream":false`)
 	assert.Equal(t, 0, logs[0].Quota)
 
 	// Upstream 422 must pass through without writing a consume log.
@@ -268,7 +351,7 @@ func TestAlignPassthroughAndZeroQuotaLog(t *testing.T) {
 		gotAuth = r.Header.Get("Authorization")
 		raw, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
-		require.NoError(t, json.Unmarshal(raw, &gotBody))
+		require.NoError(t, common.Unmarshal(raw, &gotBody))
 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("X-Request-ID", "align-upstream-1")
@@ -313,14 +396,11 @@ func TestAlignPassthroughAndZeroQuotaLog(t *testing.T) {
 	assert.Equal(t, 0, logs[0].Quota)
 	assert.False(t, logs[0].IsStream)
 	assert.Contains(t, logs[0].Other, `"request_path":"/v1/audio/alignments"`)
+	assert.Contains(t, logs[0].Other, `"is_stream":false`)
 }
 
-func TestBillingRejectsUnpricedEvenWithSelfUseAndAcceptUnset(t *testing.T) {
-	setupBillingFixture(t, `{}`)
-	// Even with SelfUseModeEnabled, AcceptUnsetRatioModel, and ModelRatio=0,
-	// missing explicit ModelPrice must be rejected before calling upstream.
-	operation_setting.SelfUseModeEnabled = true
-	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"soullink-direct/drama3":0}`))
+func TestCrossCapabilityRejectedBeforeUpstream(t *testing.T) {
+	setupBillingFixture(t, `{"soullink-direct/drama3":0,"soullink-direct/qwen3-asr-0.6b":0,"soullink-direct/qwen3-forced-aligner-0.6b":0}`)
 
 	var hits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -329,31 +409,87 @@ func TestBillingRejectsUnpricedEvenWithSelfUseAndAcceptUnset(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	gateway := httptest.NewServer(makeDistributedEngine(
-		upstream.URL,
-		"soullink-direct/drama3",
-		`{"soullink-direct/drama3":"drama3"}`,
-		dto.UserSetting{AcceptUnsetRatioModel: true},
-	))
-	defer gateway.Close()
-
-	for _, path := range []string{speechPath, alignPath} {
-		resp, err := http.Post(gateway.URL+path, "application/json", bytes.NewBufferString(`{"model":"soullink-direct/drama3","input":"hi"}`))
+	mapping := `{"soullink-direct/drama3":"drama3","soullink-direct/qwen3-asr-0.6b":"qwen3-asr-0.6b","soullink-direct/qwen3-forced-aligner-0.6b":"qwen3-forced-aligner-0.6b"}`
+	cases := []struct {
+		model string
+		path  string
+	}{
+		{"soullink-direct/drama3", alignPath},
+		{"soullink-direct/qwen3-asr-0.6b", speechPath},
+		{"soullink-direct/qwen3-asr-0.6b", alignPath},
+		{"soullink-direct/qwen3-forced-aligner-0.6b", speechPath},
+	}
+	for _, tc := range cases {
+		gateway := httptest.NewServer(makeDistributedEngine(upstream.URL, tc.model, mapping, dto.UserSetting{}))
+		resp, err := http.Post(gateway.URL+tc.path, "application/json", bytes.NewBufferString(`{"model":"`+tc.model+`","input":"hi"}`))
+		gateway.Close()
 		require.NoError(t, err)
 		resp.Body.Close()
-		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "path=%s must reject unpriced model", path)
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode, "model=%s path=%s", tc.model, tc.path)
+	}
+	assert.Zero(t, hits.Load())
+}
+
+func TestBillingRejectsUnpricedEvenWithSelfUseAndAcceptUnset(t *testing.T) {
+	setupBillingFixture(t, `{}`)
+	// Even with SelfUseModeEnabled, AcceptUnsetRatioModel, and ModelRatio=0,
+	// missing explicit ModelPrice must be rejected before calling upstream.
+	operation_setting.SelfUseModeEnabled = true
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"soullink-direct/drama3":0,"soullink-direct/qwen3-forced-aligner-0.6b":0}`))
+
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	for _, tc := range []struct {
+		path    string
+		model   string
+		mapping string
+	}{
+		{speechPath, "soullink-direct/drama3", `{"soullink-direct/drama3":"drama3"}`},
+		{alignPath, "soullink-direct/qwen3-forced-aligner-0.6b", `{"soullink-direct/qwen3-forced-aligner-0.6b":"qwen3-forced-aligner-0.6b"}`},
+	} {
+		gateway := httptest.NewServer(makeDistributedEngine(
+			upstream.URL,
+			tc.model,
+			tc.mapping,
+			dto.UserSetting{AcceptUnsetRatioModel: true},
+		))
+		resp, err := http.Post(gateway.URL+tc.path, "application/json", bytes.NewBufferString(`{"model":"`+tc.model+`","input":"hi"}`))
+		gateway.Close()
+		require.NoError(t, err)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "path=%s must reject unpriced model", tc.path)
 	}
 	assert.Zero(t, hits.Load(), "upstream must not be called when model price is unset")
 }
 
 func TestBillingPositivePerCallPriceSettlesAndRefunds(t *testing.T) {
-	setupBillingFixture(t, `{"soullink-direct/drama3":0.02}`)
+	setupBillingFixture(t, `{"soullink-direct/drama3":0.02,"soullink-direct/qwen3-forced-aligner-0.6b":0.02}`)
 
-	var failMode atomic.Bool
+	var statusCode atomic.Int32
+	var oversizedErr atomic.Bool
+	statusCode.Store(http.StatusOK)
+
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if failMode.Load() {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"bad"}`))
+		code := int(statusCode.Load())
+		if code == http.StatusFound {
+			w.Header().Set("Location", "https://example.invalid/redirect")
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte("redirect"))
+			return
+		}
+		if code != http.StatusOK {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(code)
+			if oversizedErr.Load() {
+				_, _ = w.Write(bytes.Repeat([]byte("X"), (1<<20)+4096))
+			} else {
+				_, _ = w.Write([]byte(`{"error":"upstream fail"}`))
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "audio/wav")
@@ -370,8 +506,14 @@ func TestBillingPositivePerCallPriceSettlesAndRefunds(t *testing.T) {
 	))
 	defer gateway.Close()
 
+	client := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
 	// 0.02 * 500000 = 10000 quota
-	resp, err := http.Post(gateway.URL+speechPath, "application/json", bytes.NewBufferString(`{"model":"soullink-direct/drama3","input":"hi"}`))
+	resp, err := client.Post(gateway.URL+speechPath, "application/json", bytes.NewBufferString(`{"model":"soullink-direct/drama3","input":"hi"}`))
 	require.NoError(t, err)
 	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -385,15 +527,91 @@ func TestBillingPositivePerCallPriceSettlesAndRefunds(t *testing.T) {
 	assert.Equal(t, 10000, user.UsedQuota)
 	assert.Equal(t, 1, user.RequestCount)
 
-	// Failure must refund pre-consumed quota cleanly.
-	failMode.Store(true)
-	resp2, err := http.Post(gateway.URL+speechPath, "application/json", bytes.NewBufferString(`{"model":"soullink-direct/drama3","input":"hi"}`))
-	require.NoError(t, err)
-	_, _ = io.ReadAll(resp2.Body)
-	resp2.Body.Close()
-	assert.Equal(t, http.StatusBadRequest, resp2.StatusCode)
+	// 400 / 502 (with >1 MiB error body capped at 1 MiB) / 504 / 302 must all refund cleanly.
+	for _, tc := range []struct {
+		code      int
+		oversized bool
+	}{
+		{http.StatusBadRequest, false},
+		{http.StatusBadGateway, true},
+		{http.StatusGatewayTimeout, false},
+		{http.StatusFound, false},
+	} {
+		statusCode.Store(int32(tc.code))
+		oversizedErr.Store(tc.oversized)
+		r, err := client.Post(gateway.URL+speechPath, "application/json", bytes.NewBufferString(`{"model":"soullink-direct/drama3","input":"hi"}`))
+		require.NoError(t, err)
+		errBody, err := io.ReadAll(r.Body)
+		r.Body.Close()
+		require.NoError(t, err)
+		assert.Equal(t, tc.code, r.StatusCode)
+		if tc.oversized {
+			assert.Len(t, errBody, 1<<20, "error body forwarding must be capped at 1 MiB")
+		}
+		require.NoError(t, model.DB.First(&user, 1).Error)
+		assert.Equal(t, 40000, user.Quota, "status=%d must refund pre-consumed quota", tc.code)
+		assert.Equal(t, 1, user.RequestCount)
+	}
+}
 
-	require.NoError(t, model.DB.First(&user, 1).Error)
-	assert.Equal(t, 40000, user.Quota, "failed request must refund pre-consumed quota")
-	assert.Equal(t, 1, user.RequestCount)
+func TestUpstreamTimeoutReturns504AndRefunds(t *testing.T) {
+	setupBillingFixture(t, `{"soullink-direct/drama3":0.02,"soullink-direct/qwen3-forced-aligner-0.6b":0.02}`)
+
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	for _, tc := range []struct {
+		path    string
+		model   string
+		mapping string
+	}{
+		{speechPath, "soullink-direct/drama3", `{"soullink-direct/drama3":"drama3"}`},
+		{alignPath, "soullink-direct/qwen3-forced-aligner-0.6b", `{"soullink-direct/qwen3-forced-aligner-0.6b":"qwen3-forced-aligner-0.6b"}`},
+	} {
+		engine := gin.New()
+		engine.Use(func(c *gin.Context) {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 80*time.Millisecond)
+			defer cancel()
+			c.Request = c.Request.WithContext(ctx)
+			c.Set("id", 1)
+			c.Set("token_id", 7)
+			c.Set("token_name", "voice-tok")
+			c.Set("token_key", "fixture-tok")
+			c.Set("token_unlimited_quota", false)
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUserQuota, 50000)
+			common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{})
+			common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
+			c.Set(common.RequestIdKey, "req-timeout")
+			c.Set("original_model", tc.model)
+			c.Set("channel_id", 3)
+			c.Set("channel_type", constant.ChannelTypeOpenAI)
+			c.Set("base_url", upstream.URL)
+			c.Set("channel_key", "fixture-gpu-key")
+			c.Set("model_mapping", tc.mapping)
+			c.Next()
+		})
+		engine.POST(speechPath, Speech)
+		engine.POST(alignPath, Align)
+
+		gateway := httptest.NewServer(engine)
+		resp, err := http.Post(gateway.URL+tc.path, "application/json", bytes.NewBufferString(`{"model":"`+tc.model+`","input":"hi"}`))
+		gateway.Close()
+		require.NoError(t, err)
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusGatewayTimeout, resp.StatusCode, "path=%s must map deadline exceeded to 504", tc.path)
+
+		var user model.User
+		require.NoError(t, model.DB.First(&user, 1).Error)
+		assert.Equal(t, 50000, user.Quota, "timed out request must refund pre-consumed quota")
+	}
 }

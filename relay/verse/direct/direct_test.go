@@ -56,6 +56,21 @@ func TestUpstreamURLRouting(t *testing.T) {
 	assert.Equal(t, "https://voice.example.invalid/align", alignUpstreamURL("https://voice.example.invalid/align"))
 }
 
+func TestManagedRequiresModelPrefixEvenWhenChannelPinned(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("VERSE_SOULLINK_DIRECT_CHANNEL_IDS", "3")
+
+	cDirect, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cDirect.Set("channel_id", 3)
+	cDirect.Set("original_model", "soullink-direct/drama3")
+	assert.True(t, Managed(cDirect))
+
+	cOther, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cOther.Set("channel_id", 3)
+	cOther.Set("original_model", "openai/tts-1")
+	assert.False(t, Managed(cOther), "channel pin env must not hijack non-soullink-direct models")
+}
+
 func TestResolveTargetValidation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -73,25 +88,59 @@ func TestResolveTargetValidation(t *testing.T) {
 		return c, info
 	}
 
-	t.Run("valid https channel", func(t *testing.T) {
+	t.Run("valid https speech and align channels", func(t *testing.T) {
 		c, info := makeCtx(3, constant.ChannelTypeOpenAI, "https://voice.example.invalid", "fixture-key", "soullink-direct/drama3", `{"soullink-direct/drama3":"drama3"}`)
-		tgt, status, _ := resolveTarget(c, info)
+		tgt, status, _ := resolveTarget(c, info, capabilitySpeech)
 		require.NotNil(t, tgt)
 		assert.Zero(t, status)
 		assert.Equal(t, "https://voice.example.invalid", tgt.baseURL)
 		assert.Equal(t, "drama3", tgt.upstreamModel)
+
+		ca, infoA := makeCtx(3, constant.ChannelTypeOpenAI, "https://voice.example.invalid", "fixture-key", "soullink-direct/qwen3-forced-aligner-0.6b", `{"soullink-direct/qwen3-forced-aligner-0.6b":"qwen3-forced-aligner-0.6b"}`)
+		tgtA, statusA, _ := resolveTarget(ca, infoA, capabilityAlign)
+		require.NotNil(t, tgtA)
+		assert.Zero(t, statusA)
+		assert.Equal(t, "qwen3-forced-aligner-0.6b", tgtA.upstreamModel)
+	})
+
+	t.Run("cross capability model rejected with 403", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			model   string
+			mapping string
+			cap     capability
+		}{
+			{"tts on align", "soullink-direct/drama3", `{"soullink-direct/drama3":"drama3"}`, capabilityAlign},
+			{"asr on align", "soullink-direct/qwen3-asr-0.6b", `{"soullink-direct/qwen3-asr-0.6b":"qwen3-asr-0.6b"}`, capabilityAlign},
+			{"asr on speech", "soullink-direct/qwen3-asr-0.6b", `{"soullink-direct/qwen3-asr-0.6b":"qwen3-asr-0.6b"}`, capabilitySpeech},
+			{"aligner on speech", "soullink-direct/qwen3-forced-aligner-0.6b", `{"soullink-direct/qwen3-forced-aligner-0.6b":"qwen3-forced-aligner-0.6b"}`, capabilitySpeech},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, info := makeCtx(3, constant.ChannelTypeOpenAI, "https://voice.example.invalid", "fixture-key", tc.model, tc.mapping)
+				tgt, status, _ := resolveTarget(c, info, tc.cap)
+				assert.Nil(t, tgt)
+				assert.Equal(t, http.StatusForbidden, status)
+			})
+		}
 	})
 
 	t.Run("missing model_mapping fails closed", func(t *testing.T) {
 		c, info := makeCtx(3, constant.ChannelTypeOpenAI, "https://voice.example.invalid", "fixture-key", "soullink-direct/drama3", `{}`)
-		tgt, status, _ := resolveTarget(c, info)
+		tgt, status, _ := resolveTarget(c, info, capabilitySpeech)
 		assert.Nil(t, tgt)
 		assert.Equal(t, http.StatusServiceUnavailable, status)
 	})
 
 	t.Run("mapping retaining prefix fails closed", func(t *testing.T) {
 		c, info := makeCtx(3, constant.ChannelTypeOpenAI, "https://voice.example.invalid", "fixture-key", "soullink-direct/drama3", `{"soullink-direct/drama3":"soullink-direct/other"}`)
-		tgt, status, _ := resolveTarget(c, info)
+		tgt, status, _ := resolveTarget(c, info, capabilitySpeech)
+		assert.Nil(t, tgt)
+		assert.Equal(t, http.StatusServiceUnavailable, status)
+	})
+
+	t.Run("cyclic model_mapping fails closed", func(t *testing.T) {
+		c, info := makeCtx(3, constant.ChannelTypeOpenAI, "https://voice.example.invalid", "fixture-key", "soullink-direct/drama3", `{"soullink-direct/drama3":"alias","alias":"soullink-direct/drama3"}`)
+		tgt, status, _ := resolveTarget(c, info, capabilitySpeech)
 		assert.Nil(t, tgt)
 		assert.Equal(t, http.StatusServiceUnavailable, status)
 	})
@@ -107,7 +156,7 @@ func TestResolveTargetValidation(t *testing.T) {
 			{constant.ChannelTypeOpenAI, "https://user:pass@voice.example.invalid"},
 		} {
 			c, info := makeCtx(3, tc.chType, tc.url, "fixture-key", "soullink-direct/drama3", `{"soullink-direct/drama3":"drama3"}`)
-			tgt, status, _ := resolveTarget(c, info)
+			tgt, status, _ := resolveTarget(c, info, capabilitySpeech)
 			assert.Nil(t, tgt)
 			assert.Equal(t, http.StatusServiceUnavailable, status)
 		}
@@ -116,17 +165,17 @@ func TestResolveTargetValidation(t *testing.T) {
 	t.Run("optional channel ID pinning", func(t *testing.T) {
 		t.Setenv("VERSE_SOULLINK_DIRECT_CHANNEL_IDS", "3, 5")
 		c3, info3 := makeCtx(3, constant.ChannelTypeOpenAI, "http://127.0.0.1:8080", "fixture-key", "soullink-direct/drama3", `{"soullink-direct/drama3":"drama3"}`)
-		tgt3, _, _ := resolveTarget(c3, info3)
+		tgt3, _, _ := resolveTarget(c3, info3, capabilitySpeech)
 		require.NotNil(t, tgt3)
 
 		c4, info4 := makeCtx(4, constant.ChannelTypeOpenAI, "http://127.0.0.1:8080", "fixture-key", "soullink-direct/drama3", `{"soullink-direct/drama3":"drama3"}`)
-		tgt4, status4, _ := resolveTarget(c4, info4)
+		tgt4, status4, _ := resolveTarget(c4, info4, capabilitySpeech)
 		assert.Nil(t, tgt4)
 		assert.Equal(t, http.StatusServiceUnavailable, status4)
 
 		t.Setenv("VERSE_SOULLINK_DIRECT_CHANNEL_IDS", "bad")
 		cBad, infoBad := makeCtx(3, constant.ChannelTypeOpenAI, "http://127.0.0.1:8080", "fixture-key", "soullink-direct/drama3", `{"soullink-direct/drama3":"drama3"}`)
-		tgtBad, statusBad, _ := resolveTarget(cBad, infoBad)
+		tgtBad, statusBad, _ := resolveTarget(cBad, infoBad, capabilitySpeech)
 		assert.Nil(t, tgtBad)
 		assert.Equal(t, http.StatusServiceUnavailable, statusBad)
 	})

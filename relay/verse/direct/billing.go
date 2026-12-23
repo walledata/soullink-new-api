@@ -18,21 +18,12 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-type outcome uint8
-
-const (
-	unsent outcome = iota
-	uncertain
-	rejected
-	charge
-)
-
 type bill struct {
 	info        *relaycommon.RelayInfo
 	requestPath string
 	modelPrice  float64
 	quota       int
-	result      outcome
+	charged     bool
 }
 
 // reserve enforces explicit per-call ModelPrice configuration (e.g. 0) and
@@ -92,14 +83,10 @@ func reserve(c *gin.Context, info *relaycommon.RelayInfo, requestPath string) *b
 func (b *bill) finish(c *gin.Context) {
 	i := b.info
 	h := i.FinalPreConsumedQuota
-	switch b.result {
-	case unsent, rejected:
+	if !b.charged {
 		if i.Billing != nil && i.Billing.NeedsRefund() {
 			i.Billing.Refund(c)
 		}
-		return
-	case uncertain:
-		logger.LogWarn(c, common.LogText("Verse direct result unknown, retaining reservation %d", h))
 		return
 	}
 
@@ -112,6 +99,7 @@ func (b *bill) finish(c *gin.Context) {
 		"group_ratio":        i.PriceData.GroupRatioInfo.GroupRatio,
 		"pre_consumed_quota": h,
 		"upstream_model":     i.UpstreamModelName,
+		"is_stream":          i.IsStream,
 	})
 	if err := service.SettleBilling(c, i, b.quota); err != nil {
 		logger.LogWarn(c, common.LogText("Verse direct settlement failed, actual debit unconfirmed"))

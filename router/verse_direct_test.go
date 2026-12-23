@@ -3,7 +3,6 @@ package router
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -15,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/verse/direct"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -74,7 +74,7 @@ func TestVerseDirectEndToEndThroughRelayRouter(t *testing.T) {
 		switch r.URL.Path {
 		case "/drama3/speech":
 			var body map[string]any
-			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			require.NoError(t, common.DecodeJson(r.Body, &body))
 			seenTTSModel, _ = body["model"].(string)
 			assert.Equal(t, true, body["stream"])
 			assert.Equal(t, "audio", body["stream_format"])
@@ -98,7 +98,7 @@ func TestVerseDirectEndToEndThroughRelayRouter(t *testing.T) {
 			_, _ = w.Write([]byte(`{"text":"测试语音","process_ms":42}`))
 		case "/align":
 			var body map[string]any
-			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			require.NoError(t, common.DecodeJson(r.Body, &body))
 			seenAlignModel, _ = body["model"].(string)
 			assert.Equal(t, "测试语音", body["text"])
 			w.Header().Set("Content-Type", "application/json")
@@ -115,7 +115,10 @@ func TestVerseDirectEndToEndThroughRelayRouter(t *testing.T) {
 	directModels := "soullink-direct/drama3,soullink-direct/qwen3-asr-0.6b,soullink-direct/qwen3-forced-aligner-0.6b"
 
 	require.NoError(t, model.DB.Create(&model.User{
-		Id: 1, Username: "voice-user", Status: common.UserStatusEnabled, Quota: 10000, Group: "default",
+		Id: 1, Username: "voice-user", AffCode: "aff1", Status: common.UserStatusEnabled, Quota: 10000, Group: "default",
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.User{
+		Id: 2, Username: "voice-admin", AffCode: "aff2", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Quota: 10000, Group: "default",
 	}).Error)
 	require.NoError(t, model.DB.Create(&model.Token{
 		Id: 10, UserId: 1, Key: "directtoken", Name: "direct-tok", Status: common.TokenStatusEnabled,
@@ -126,6 +129,15 @@ func TestVerseDirectEndToEndThroughRelayRouter(t *testing.T) {
 		RemainQuota: 10000, Group: "default", ExpiredTime: -1,
 		ModelLimitsEnabled: true, ModelLimits: "other/model",
 	}).Error)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: 12, UserId: 2, Key: "adminlimited", Name: "admin-limited", Status: common.TokenStatusEnabled,
+		RemainQuota: 10000, Group: "default", ExpiredTime: -1,
+		ModelLimitsEnabled: true, ModelLimits: "other/model",
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: 13, UserId: 2, Key: "admintoken", Name: "admin-tok", Status: common.TokenStatusEnabled,
+		RemainQuota: 10000, Group: "default", ExpiredTime: -1,
+	}).Error)
 	require.NoError(t, model.DB.Create(&model.Channel{
 		Id: 3, Name: "soullink-direct", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
 		Key: "fixture-gpu-key", BaseURL: &baseURL, Group: "default", Models: directModels, ModelMapping: &mapping,
@@ -134,10 +146,15 @@ func TestVerseDirectEndToEndThroughRelayRouter(t *testing.T) {
 		Id: 4, Name: "generic-openai", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
 		Key: "fixture-other", BaseURL: &baseURL, Group: "default", Models: "other/model",
 	}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{
+		Id: 5, Name: "openrouter-speech", Type: constant.ChannelTypeOpenRouter, Status: common.ChannelStatusEnabled,
+		Key: "fixture-or-key", BaseURL: &baseURL, Group: "default", Models: "openrouter/demo-tts",
+	}).Error)
 	for _, m := range []string{"soullink-direct/drama3", "soullink-direct/qwen3-asr-0.6b", "soullink-direct/qwen3-forced-aligner-0.6b"} {
 		require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: m, ChannelId: 3, Enabled: true}).Error)
 	}
 	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "other/model", ChannelId: 4, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "openrouter/demo-tts", ChannelId: 5, Enabled: true}).Error)
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"soullink-direct/drama3":0,"soullink-direct/qwen3-asr-0.6b":0,"soullink-direct/qwen3-forced-aligner-0.6b":0}`))
 
 	engine := gin.New()
@@ -196,23 +213,43 @@ func TestVerseDirectEndToEndThroughRelayRouter(t *testing.T) {
 	assert.JSONEq(t, `{"ok":true,"items":[{"text":"测","start_time":0.0,"end_time":0.1}]}`, string(alignBody))
 	assert.Equal(t, "qwen3-forced-aligner-0.6b", seenAlignModel)
 
-	// 4. Non-direct model on /v1/audio/alignments must be rejected (403)
-	badAlignReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/audio/alignments", bytes.NewBufferString(`{"model":"other/model","text":"测试","sample_rate":16000,"audio_pcm_s16le_b64":"AAAA"}`))
-	badAlignReq.Header.Set("Authorization", "Bearer sk-directtoken")
-	badAlignReq.Header.Set("Content-Type", "application/json")
-	badAlignResp, err := http.DefaultClient.Do(badAlignReq)
-	require.NoError(t, err)
-	badAlignResp.Body.Close()
-	assert.Equal(t, http.StatusForbidden, badAlignResp.StatusCode)
+	// 4. Non-direct model & cross-capability model on /v1/audio/alignments or /v1/audio/speech must be rejected (403)
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/v1/audio/alignments", `{"model":"other/model","text":"测试","sample_rate":16000,"audio_pcm_s16le_b64":"AAAA"}`},
+		{"/v1/audio/alignments", `{"model":"soullink-direct/drama3","text":"测试","sample_rate":16000,"audio_pcm_s16le_b64":"AAAA"}`},
+		{"/v1/audio/speech", `{"model":"soullink-direct/qwen3-forced-aligner-0.6b","input":"hi"}`},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+tc.path, bytes.NewBufferString(tc.body))
+		req.Header.Set("Authorization", "Bearer sk-directtoken")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode, "path=%s body=%s", tc.path, tc.body)
+	}
 
-	// 5. Token without model permission must be rejected (403)
-	forbidReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/audio/speech", bytes.NewBufferString(`{"model":"soullink-direct/drama3","input":"hi"}`))
-	forbidReq.Header.Set("Authorization", "Bearer sk-limitedtoken")
-	forbidReq.Header.Set("Content-Type", "application/json")
-	forbidResp, err := http.DefaultClient.Do(forbidReq)
-	require.NoError(t, err)
-	forbidResp.Body.Close()
-	assert.Equal(t, http.StatusForbidden, forbidResp.StatusCode)
+	// 5. Token without model permission (including admin channel pin sk-<key>-<channel_id>) must be rejected (403)
+	for _, tc := range []struct {
+		token string
+		path  string
+		body  string
+	}{
+		{"sk-limitedtoken", "/v1/audio/speech", `{"model":"soullink-direct/drama3","input":"hi"}`},
+		{"sk-adminlimited-3", "/v1/audio/speech", `{"model":"soullink-direct/drama3","input":"hi"}`},
+		{"sk-adminlimited-3", "/v1/audio/alignments", `{"model":"soullink-direct/qwen3-forced-aligner-0.6b","text":"测试","sample_rate":16000,"audio_pcm_s16le_b64":"AAAA"}`},
+		{"sk-admintoken-3", "/v1/audio/speech", `{"model":"soullink-direct/unconfigured","input":"hi"}`},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+tc.path, bytes.NewBufferString(tc.body))
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode, "token=%s path=%s", tc.token, tc.path)
+	}
 
 	// 6. Bare unprefixed model name must fail (404 model not configured for any group)
 	bareReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/audio/speech", bytes.NewBufferString(`{"model":"drama3","input":"hi"}`))
@@ -223,7 +260,33 @@ func TestVerseDirectEndToEndThroughRelayRouter(t *testing.T) {
 	bareResp.Body.Close()
 	assert.Equal(t, http.StatusNotFound, bareResp.StatusCode)
 
-	// 7. Verify billing & logs: 3 zero-quota consume logs, 0 quota deducted, 3 requests counted
+	// 7. OpenRouter TTS channel continues to dispatch to verseSpeech (openrouter) rather than direct.Speech
+	t.Setenv("VERSE_OPENROUTER_CHANNEL_ID", "")
+	orReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/audio/speech", bytes.NewBufferString(`{"model":"openrouter/demo-tts","input":"hi"}`))
+	orReq.Header.Set("Authorization", "Bearer sk-directtoken")
+	orReq.Header.Set("Content-Type", "application/json")
+	orResp, err := http.DefaultClient.Do(orReq)
+	require.NoError(t, err)
+	orBody, _ := io.ReadAll(orResp.Body)
+	orResp.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, orResp.StatusCode)
+	assert.Contains(t, string(orBody), `"type":"speech_error"`, "OpenRouter TTS must route to openrouter.Speech")
+
+	// 8. /v1/audio/alignments enforces 25 MiB body limit (413)
+	oversized := bytes.NewBuffer(make([]byte, 0, direct.MaxBodyBytes+128))
+	oversized.WriteString(`{"model":"soullink-direct/qwen3-forced-aligner-0.6b","text":"`)
+	oversized.Write(bytes.Repeat([]byte("a"), direct.MaxBodyBytes+64))
+	oversized.WriteString(`"}`)
+	bigReq, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/audio/alignments", oversized)
+	require.NoError(t, err)
+	bigReq.Header.Set("Authorization", "Bearer sk-directtoken")
+	bigReq.Header.Set("Content-Type", "application/json")
+	bigResp, err := http.DefaultClient.Do(bigReq)
+	require.NoError(t, err)
+	bigResp.Body.Close()
+	assert.Equal(t, http.StatusRequestEntityTooLarge, bigResp.StatusCode)
+
+	// 9. Verify billing & logs: 3 zero-quota consume logs, 0 quota deducted, 3 requests counted
 	var logs []model.Log
 	require.Eventually(t, func() bool {
 		logs = nil
