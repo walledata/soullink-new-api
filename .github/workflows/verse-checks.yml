@@ -13,6 +13,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Keep private hosts and credentials out of the public repository
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          VERSE_PUBLIC_DENYLIST: ${{ secrets.VERSE_PUBLIC_DENYLIST }}
+        run: python3 -B ops/verse/tests/public_guard.py
       - name: Review fork changes and upstream dependencies separately
         run: bash ops/verse/tests/baseline.sh
       - name: Test host programs without starting any units
