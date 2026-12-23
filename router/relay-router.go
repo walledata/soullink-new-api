@@ -76,6 +76,7 @@ func SetRelayRouter(router *gin.Engine) {
 	relayV1Router.Use(middleware.SystemPerformanceCheck())
 	relayV1Router.Use(middleware.TokenAuth())
 	registerVerseSpeech(relayV1Router)
+	registerVerseDirectPre(relayV1Router)
 	{
 		// Responses WebSocket route. Channel selection happens after the first
 		// response.create event; each event runs the ordinary request limiter.
@@ -148,11 +149,12 @@ func SetRelayRouter(router *gin.Engine) {
 			controller.Relay(c, types.RelayFormatOpenAIAudio)
 		})
 		httpRouter.POST("/audio/speech", func(c *gin.Context) {
-			if verseSpeech(c) {
+			if verseSpeech(c) || verseDirectSpeech(c) {
 				return
 			}
 			controller.Relay(c, types.RelayFormatOpenAIAudio)
 		})
+		registerVerseDirect(httpRouter)
 
 		// rerank related routes
 		httpRouter.POST("/rerank", func(c *gin.Context) {

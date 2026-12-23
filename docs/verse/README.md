@@ -6,11 +6,12 @@
 
 | 文件或目录 | 用途 |
 | --- | --- |
-| `router/relay-router.go` | 在 SetRelayRouter 中分流语音价格查询、安装查询路由与读体限制、在原生分发后接管指定渠道 |
+| `router/relay-router.go` | 在 SetRelayRouter 中分流语音价格查询、安装查询路由与读体限制、在原生分发后接管 OpenRouter 与 `soullink-direct` 渠道并注册 `/v1/audio/alignments` |
 | `controller/option.go` | 在原有管理选项 GET 中声明支持按模型更新，PUT 增加可选的 `verse_prices`。保留原权限和管理审计 |
 | `model/verse_prices.go`、`controller/verse_prices_test.go` | 在原生价格事务内合并指定模型的单项改动，复用锁、价格校验与缓存更新。覆盖最后一次读取后外部改价的回归 |
 | `web/src/features/channels/index.tsx` | 唯一改动的上游前端文件。导入组件，在 Actions 中渲染一次 |
-| `router/verse_speech.go`、`relay/verse/openrouter/` | 新增路由辅助函数、目录、合成、价格、计费、Generation 归属和 Go 测试 |
+| `router/verse_speech.go`、`relay/verse/openrouter/` | 新增 OpenRouter 语音路由辅助函数、目录、合成、价格、计费、Generation 归属和 Go 测试 |
+| `router/verse_direct.go`、`relay/verse/direct/` | 新增 `soullink-direct/` 自托管语音扩展，支持 `POST /v1/audio/speech` 流式透传、`POST /v1/audio/alignments` 对齐透传与原生按次计费及 Go 测试 |
 | `web/src/features/channels/verse/` | 新增组件和测试。复用 Button、useAuthStore、hasPermission、useTranslation、官方 HTTP 客户端和列表查询键 |
 | `ops/verse/` | 独立交付的宿主机程序、配置片段和测试 |
 | `.github/workflows/verse-checks.yml`、`docs/verse/` | 只读 PR 校验及维护文档 |
@@ -36,6 +37,8 @@
 * 仅输入价按 Unicode 字符数，只有输出价按 10 秒，双价按官方输入 Token 估计加 250 个输出 Token，双零免费。多说话人拼接各段 text，忽略附加指令的费用。按单价计算美元，再乘原生额度单位和生效分组倍率，使用原生受检舍入，溢出即拒绝。正价格可能舍入到零。估算额 Q 在请求前固定，实际预扣 H 可为零。供应商账单可高于或低于估算。
 * 2xx 首个非空片段在写客户端之前确定收费，包括心跳。结束或中断才结算一次 Q，并分别尝试统计与写消费记录。明确未发出、明确拒绝及正常空响应只通过原生机制退还实际预扣。错误响应须带可辨认的供应商错误结构，代理 502、504、丢失响应等未确认状态只保留 H 并告警。无自动追账。结算异常、消费日志失败、批次失败或崩溃均须人工对照原请求、资金、统计及日志，禁止重发、重复结算或按 Q 推断实际扣款。
 * `GET /v1/generation?id=...` 只查询本版本新请求。先在 `model.LOG_DB` 核实全局唯一消费记录及原用户、令牌、渠道、模型、请求路径和估算标记，再查原出口。读取上游费用不会改账。消费日志未写、已清理、标记冲突、令牌失效或额度耗尽均会导致不可查。发布前核对消费日志开关及留存策略。历史消费日志保留。
+* `soullink-direct/` 自托管语音渠道为 OpenAI 类型（手工维护，不接同步脚本，不受渠道 1、2 写入保护限制），按需设置可选环境变量 `VERSE_SOULLINK_DIRECT_CHANNEL_IDS`（逗号分隔渠道 ID）钉死渠道范围。渠道须配置 `model_mapping` 去掉 `soullink-direct/` 前缀后再发给上游；缺少映射时直接拒绝。
+* 三个 `soullink-direct/*` 模型（语音合成、转写、强制对齐）均在原生模型定价中显式设为按次计价 `ModelPrice = 0`，不依赖 `SelfUseModeEnabled` 或 `AcceptUnsetRatioModel` 放行。转写（`POST /v1/audio/transcriptions`）走原生转写链路（客户端上传 `.wav` 文件且保持 `CountToken=true`）；合成（`POST /v1/audio/speech`）与强制对齐（`POST /v1/audio/alignments`）由 `relay/verse/direct` 接管：合成按上游流式边收边转发并保留 `X-Audio-Sample-Rate`、`X-Audio-Channels`、`X-Audio-Format` 等响应头（入口代理配 `flush_interval -1`）；对齐按原样 JSON 转发至上游 `/align`。每次成功均走原生计费、累计请求次数并写入一条零额度消费日志。
 
 ## 网关版本号
 
@@ -84,7 +87,7 @@ for module in . relaykit tokenkit pluginkit; do
   (cd "$module" && go vet ./... && go build ./...)
 done
 make test
-go test -race ./relay/verse/openrouter
+go test -race ./relay/verse/openrouter ./relay/verse/direct
 go test ./controller -run '^TestVersePrice'
 ```
 

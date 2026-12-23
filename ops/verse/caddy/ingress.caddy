@@ -40,6 +40,7 @@ handle @verse_speech {
         header_up X-Real-IP {remote_host}
         header_up -Sec-WebSocket-Protocol
         header_up -mj-api-secret
+        flush_interval -1
         transport http {
             keepalive off
             response_header_timeout 310s
