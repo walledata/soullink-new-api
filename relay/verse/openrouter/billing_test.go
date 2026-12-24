@@ -57,11 +57,11 @@ func TestSettlementFailureStillRecordsEstimateOnce(t *testing.T) {
 	redis := common.RedisEnabled
 	common.RedisEnabled = false
 	defer func() { common.RedisEnabled = redis }()
-	primary, logs, export, batch, enabled := model.DB, model.LOG_DB, common.DataExportEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled
+	primary, logs, export, batch, enabled, remind := model.DB, model.LOG_DB, common.DataExportEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.QuotaRemindEnabled
 	defer func() {
-		model.DB, model.LOG_DB, common.DataExportEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled = primary, logs, export, batch, enabled
+		model.DB, model.LOG_DB, common.DataExportEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.QuotaRemindEnabled = primary, logs, export, batch, enabled, remind
 	}()
-	common.DataExportEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled = false, false, true
+	common.DataExportEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.QuotaRemindEnabled = false, false, true, false
 	for _, failure := range []string{"funding", "token after funding", "log"} {
 		t.Run(failure, func(t *testing.T) {
 			for _, target := range []**gorm.DB{&model.DB, &model.LOG_DB} {
