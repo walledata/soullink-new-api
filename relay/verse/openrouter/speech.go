@@ -187,6 +187,12 @@ func Speech(c *gin.Context) {
 	}
 	b.info.IsStream = strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	c.Header("Content-Type", resp.Header.Get("Content-Type"))
+	if mediaType := resp.Header.Get("X-Audio-Media-Type"); mediaType != "" {
+		c.Header("X-Audio-Media-Type", mediaType)
+	}
+	if disposition := resp.Header.Get("Content-Disposition"); disposition != "" {
+		c.Header("Content-Disposition", disposition)
+	}
 	c.Status(resp.StatusCode)
 	err = stream(resp.Body, c.Writer, b)
 	if err != nil {
@@ -195,6 +201,8 @@ func Speech(c *gin.Context) {
 	if b.result != charge && ctx.Err() == nil {
 		c.Writer.Header().Del("X-Generation-Id")
 		c.Writer.Header().Del("Content-Type")
+		c.Writer.Header().Del("X-Audio-Media-Type")
+		c.Writer.Header().Del("Content-Disposition")
 		fail(c, 502, "Empty or interrupted speech response")
 	}
 }
@@ -247,6 +255,9 @@ func forwardFailure(c *gin.Context, r *http.Response, b *bill) {
 		b.result = rejected
 	}
 	c.Header("Content-Type", r.Header.Get("Content-Type"))
+	if retryAfter := r.Header.Get("Retry-After"); retryAfter != "" {
+		c.Header("Retry-After", retryAfter)
+	}
 	c.Status(r.StatusCode)
 	_, _ = c.Writer.Write(data)
 	if len(data) > capBytes {

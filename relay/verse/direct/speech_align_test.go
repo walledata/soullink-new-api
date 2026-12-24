@@ -36,6 +36,7 @@ func setupBillingFixture(t *testing.T, modelPrices string) {
 	origExport := common.DataExportEnabled
 	origBatch := common.BatchUpdateEnabled
 	origLogConsume := common.LogConsumeEnabled
+	origQuotaRemind := common.QuotaRemindEnabled
 	origPrices := ratio_setting.ModelPrice2JSONString()
 	origRatios := ratio_setting.ModelRatio2JSONString()
 	origSelfUse := operation_setting.SelfUseModeEnabled
@@ -47,6 +48,7 @@ func setupBillingFixture(t *testing.T, modelPrices string) {
 		common.DataExportEnabled = origExport
 		common.BatchUpdateEnabled = origBatch
 		common.LogConsumeEnabled = origLogConsume
+		common.QuotaRemindEnabled = origQuotaRemind
 		operation_setting.SelfUseModeEnabled = origSelfUse
 		_ = ratio_setting.UpdateModelPriceByJSONString(origPrices)
 		_ = ratio_setting.UpdateModelRatioByJSONString(origRatios)
@@ -56,6 +58,7 @@ func setupBillingFixture(t *testing.T, modelPrices string) {
 	common.DataExportEnabled = false
 	common.BatchUpdateEnabled = false
 	common.LogConsumeEnabled = true
+	common.QuotaRemindEnabled = false
 
 	for _, target := range []**gorm.DB{&model.DB, &model.LOG_DB} {
 		db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
@@ -544,9 +547,15 @@ func TestBillingPositivePerCallPriceSettlesAndRefunds(t *testing.T) {
 			assert.Len(t, errBody, 1<<20, "error body forwarding must be capped at 1 MiB")
 		}
 		<-reqDone
-		require.NoError(t, model.DB.First(&user, 1).Error)
-		assert.Equal(t, 40000, user.Quota, "status=%d must refund pre-consumed quota", tc.code)
-		assert.Equal(t, 1, user.RequestCount)
+		require.Eventually(t, func() bool {
+			var u model.User
+			var tok model.Token
+			return model.DB.First(&u, 1).Error == nil &&
+				model.DB.First(&tok, 7).Error == nil &&
+				u.Quota == 40000 &&
+				tok.RemainQuota == 40000 &&
+				u.RequestCount == 1
+		}, 2*time.Second, 10*time.Millisecond, "status=%d must refund pre-consumed quota", tc.code)
 	}
 }
 
@@ -593,9 +602,14 @@ func TestUpstreamTimeoutReturns504AndRefunds(t *testing.T) {
 		gateway.Close()
 		assert.Equal(t, http.StatusGatewayTimeout, resp.StatusCode, "path=%s must map deadline exceeded to 504", tc.path)
 
-		var user model.User
-		require.NoError(t, model.DB.First(&user, 1).Error)
-		assert.Equal(t, 50000, user.Quota, "timed out request must refund pre-consumed quota")
+		require.Eventually(t, func() bool {
+			var u model.User
+			var tok model.Token
+			return model.DB.First(&u, 1).Error == nil &&
+				model.DB.First(&tok, 7).Error == nil &&
+				u.Quota == 50000 &&
+				tok.RemainQuota == 50000
+		}, 2*time.Second, 10*time.Millisecond, "timed out request must refund pre-consumed quota")
 	}
 
 	// Also verify transport-level ResponseHeaderTimeout (net.Error Timeout, not context.DeadlineExceeded) maps to 504.
@@ -622,7 +636,12 @@ func TestUpstreamTimeoutReturns504AndRefunds(t *testing.T) {
 	<-reqDone
 	assert.Equal(t, http.StatusGatewayTimeout, resp.StatusCode, "ResponseHeaderTimeout must map to 504")
 
-	var user model.User
-	require.NoError(t, model.DB.First(&user, 1).Error)
-	assert.Equal(t, 50000, user.Quota, "transport header timeout must refund pre-consumed quota")
+	require.Eventually(t, func() bool {
+		var u model.User
+		var tok model.Token
+		return model.DB.First(&u, 1).Error == nil &&
+			model.DB.First(&tok, 7).Error == nil &&
+			u.Quota == 50000 &&
+			tok.RemainQuota == 50000
+	}, 2*time.Second, 10*time.Millisecond, "transport header timeout must refund pre-consumed quota")
 }

@@ -10,6 +10,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
 )
@@ -52,7 +53,10 @@ func reserve(c *gin.Context, e estimate) *bill {
 		fail(c, 400, "Speech quota out of range")
 		return nil
 	}
-	if q > 0 {
+	info.PriceData.QuotaToPreConsume = q
+	info.PriceData.FreeModel = !operation_setting.GetQuotaSetting().EnableFreeModelPreConsume &&
+		(ratio.GroupRatio == 0 || e.usd.IsZero())
+	if !info.PriceData.FreeModel {
 		if err := service.PreConsumeBilling(c, q, info); err != nil {
 			fail(c, err.StatusCode, "Speech billing authorization failed")
 			return nil

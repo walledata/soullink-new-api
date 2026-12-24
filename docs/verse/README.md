@@ -120,7 +120,23 @@ go test ./controller -run '^TestVersePrice'
 ## 代理与授权
 
 1. 公网 HTTPS 站点保留证书、独立路由及访问控制。移除旧语音路由、外层 Basic Auth、管理 Bearer 删除规则、HTML 重写与注入。原全站 25MB 限制由 ingress 片段按路径处理。站点内用 `route` 强制排序，依次导入 `ingress.caddy`、保留原有独立路由和指向网关的普通 `handle /v1/*`、最后导入 `management.caddy`。不得在专用语音路由之前再套一层原全站限制。
-2. 在站点外导入 `internal.caddy`。私有 newapi.sock 只接收 sessions 和 self 两个 GET。controls.sock 只承载受限同步。绑定路径受文件系统隔离。代理不要记录 Authorization、Cookie、临时链接或中继凭据。禁止启用明文凭据访问日志。
+2. 在站点外导入 `internal.caddy`。私有 newapi.sock 只接收 sessions 和 self 两个 GET。controls.sock 只承载受限同步。绑定路径受文件系统隔离。代理不要记录 Authorization、Cookie、临时链接或中继凭据。禁止启用明文凭据访问日志，在私有 `Caddyfile` 全局选项中配置 `log` `format filter` 过滤敏感请求头，避免反代异常日志将凭据明文写入容器标准输出（站点内若单独启用 `log` 块也须套用同一过滤规则）：
+
+   ```caddyfile
+   {
+       log {
+           format filter {
+               wrap json
+               fields {
+                   request>headers>Authorization delete
+                   request>headers>Cookie delete
+                   request>headers>X-Api-Key delete
+                   request>headers>X-Relay-Token delete
+               }
+           }
+       }
+   }
+   ```
 3. 保留私有 18443 站点及其网络限制。把原出口地址作为 `VERSE_RELAY`，将原 Host、私有中继头与 transport 设置放在站点外的 `(verse_relay)` 片段中。在 transport 内以 `keepalive {args[0]}` 代替固定值。语音链两段禁用连接复用以获得完整的读超时，其他出口保留原 90 秒。不要在该片段重复设置 flush_interval、Authorization 或代理目标。用 `import egress.caddy` 替换原站点内全局大小限制和单一代理。按实际挂载使用完整导入路径。仅语音 POST 使用 26214400 字节，其他请求仍用 25MB。OpenRouter 出口代理使用默认刷新以传播取消；公网入口 `ingress.caddy` 的 `@verse_speech` 显式启用 `flush_interval -1`，确保二进制 `audio/pcm` 等流式语音按块即时下发（公网入口 310 秒，现有内网 300 秒超时更早生效）。校验完整私有配置并联测流式首段与取消。
 4. 设置 `TRUSTED_PROXIES` 为直接代理的稳定地址或最小专用网段，核对容器重建前后的来源、伪造转发头、限流、Secure Cookie 与实际 HTTPS 来源。只允许预期的 Origin，关闭公开注册和密码注册，逐一检查登录页、匿名 API 和价格公开范围。
 5. 在封闭入口由每位管理员及 Root 按官方流程启用 TOTP。验证错误码、退出重登和旧会话失效，分开保管四个恢复码。Root 独立签发两枚具名令牌。两枚均需 `channel:read`、`channel:write`、`option:read`、`option:write`，仅 Cerebras 另需 `channel:operate`。记录到期和轮换责任，验证新凭据后撤销旧管理令牌并复验，禁止等待过渡期自然结束。模型 Key 独立。
